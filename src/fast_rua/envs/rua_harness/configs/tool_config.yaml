@@ -1,0 +1,9 @@
+tools:
+  - class_name: fast_rua.envs.rua_harness.tool.RuaHarnessTool
+    config:
+      type: native
+      env_class: fast_rua.envs.rua_harness.env.RuaHarnessLiberoEnv
+      log_dir: ${oc.env:FAST_RUA_LOG_DIR}
+      server_n: ${oc.env:RUA_HARNESS_SERVER_N,96}
+      max_turns: 40
+      budget_s: 7200

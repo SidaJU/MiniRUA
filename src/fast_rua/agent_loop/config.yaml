@@ -1,0 +1,5 @@
+# actor_rollout_ref.rollout.agent.agent_loop_config_path; verl instantiates the entry with hydra.
+- name: fast_rua_agent         # rollout.agent.default_agent_loop; the rows carry no agent_name
+  _target_: fast_rua.agent_loop.agent_loop.PearAgentLoop
+- name: rua_harness_native
+  _target_: fast_rua.envs.rua_harness.native_loop.NativeRuaHarnessAgentLoop

@@ -1,0 +1,11 @@
+{
+  "standard_source_commit": "e0190ddb757955131578e9f9071f4ee8e7113f7a",
+  "files": {
+    "01_rules.md": "b7760145e0e6e8bbf28caa11e29051d9bf4bd4eae6632a5c214f132e8618dead",
+    "02_world.md": "2864edf2cfcb6e690b86593418aeaf5cd05e3d6b0fff72d74263a5f8a4bddc54",
+    "03_api.md": "33182620bc8ad69d46d0c14ab055ec77dd7c4959e2ae7edec95cabcf1f95c4d9",
+    "04_seeing.md": "f80bfc8b8fc95dceb96ffe61efe1f64073e6d91666de4d178b9575a43d95b2e2",
+    "05_acting.md": "2d985f71f30883815cf4d670735c6b62709ed75fd10b2f66f92c62f3ab3f5b36",
+    "06_checking.md": "67dcde1a8bcb8fc367758c638857367efe3fb611bce054664d15d7b4c30974ed"
+  }
+}

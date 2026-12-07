@@ -1,0 +1,50 @@
+# RuaHarness settings for a RoboDojo run (read by deploy.py; first block is XPolicyLab's own).
+# Every setting from `api` on can be overridden per run by a RUA_HARNESS_<NAME> environment
+# variable (e.g., RUA_HARNESS_MOTION=v2, RUA_HARNESS_SKILLS=1, RUA_HARNESS_MAX_TURNS=60).
+policy_name: RuaHarness
+protocol: ws
+host: localhost
+port: null
+bench_name: null
+task_name: null
+ckpt_name: null
+env_cfg_type: null
+seed: null
+action_type: joint
+gpu_id: null
+eval_batch: false
+
+# -- the agent ----------------------------------------------------------------------------------
+api: openai
+api_base: http://127.0.0.1:48710/v1
+api_key_file: ~/.config/rua_harness/api-key
+ca_file: ""
+model: fast-rua-qwen27b
+reasoning_effort: ""
+max_tokens: 8192
+stream: false
+responses: false
+history_reasoning: false
+skills: false
+ladder: false
+
+# -- limits of one episode ----------------------------------------------------------------------
+max_turns: 100
+budget_s: 5400
+nudges: 3
+images_max: 20
+images_low: 14
+images_bytes_max: 10000000
+jpeg_quality: 90
+cell_cpu_s: 120
+cell_idle_s: 150
+cell_total_s: 1800
+motion: v2
+
+# -- perception ---------------------------------------------------------------------------------
+sam3_url: http://127.0.0.1:18300
+
+# -- plumbing -----------------------------------------------------------------------------------
+poll_s: 20.0
+wrap_up_s: 30.0
+result_dir: results

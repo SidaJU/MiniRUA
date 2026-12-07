@@ -1,0 +1,9 @@
+Fast-RUA
+Copyright 2026 RobotEra Team.
+
+This project is licensed under the Apache License, Version 2.0.
+
+This repository incorporates and adapts components from:
+- PEAR (https://github.com/mit-han-lab/pear), Apache License 2.0.
+- HexaShell (https://github.com/HexaFuture/HexaShell), Apache License 2.0.
+  See harness/NOTICE and harness/THIRD_PARTY_VERSIONS.md for third-party notices.

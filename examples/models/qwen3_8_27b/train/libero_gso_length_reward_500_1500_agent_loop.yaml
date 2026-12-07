@@ -1,0 +1,4 @@
+- name: rua_harness_native
+  _target_: libero_gso_length_reward.LengthRewardRuaHarnessAgentLoop
+  free_reply_tokens: 500
+  excess_tokens_per_point: 1500

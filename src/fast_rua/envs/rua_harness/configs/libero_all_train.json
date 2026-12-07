@@ -1,0 +1,14 @@
+{
+  "env_class": "fast_rua.envs.rua_harness.libero_gso.LiberoGsoEnv",
+  "data_source": "suite",
+  "env": {
+    "suite": [
+      "libero_spatial",
+      "libero_object",
+      "libero_goal",
+      "libero_10"
+    ],
+    "task_id": "0-9",
+    "trial_id": "0-49"
+  }
+}

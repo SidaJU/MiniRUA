@@ -1,0 +1,7 @@
+Franka Robotics franka_description, retrieved 2026-11-26 (main).
+https://github.com/frankarobotics/franka_description
+kinematics.yaml and joint_limits.yaml: robots/fr3/
+arm_geometry.json: extracted capsule primitives from robots/common/franka_arm.xacro; sc_yaw from link_with_sc; excluded pairs from robots/common/franka_arm.srdf.xacro.
+Capsule length is the distance between end-sphere centers, not overall length.
+Geometry is an offline approximation, not a copy of Franka Control protection code.
+Original source snapshot: local/upstream/franka_description/

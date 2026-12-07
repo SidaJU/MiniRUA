@@ -1,0 +1,64 @@
+{
+  "description": "Template Franka Research 3 + Robotiq 2F-85 adapter configuration; copy to fr3.local.json and fill in your calibrated camera matrices and NUC endpoint.",
+  "control_rpc": "tcp://<fr3-nuc-ip>:4242",
+  "robot_controller_ip": "<fr3-fci-ip>",
+  "camera_python": "/path/to/zed-venv/bin/python",
+  "droid_python": "/path/to/droid-venv/bin/python",
+  "cameras": [
+    {
+      "role": "wrist",
+      "serial": 0,
+      "view": "LEFT rectified",
+      "image_size": [1280, 720],
+      "camera_disable_self_calib": true,
+      "translation_units": "meters",
+      "K": [
+        [700.0, 0.0, 640.0],
+        [0.0, 700.0, 360.0],
+        [0.0, 0.0, 1.0]
+      ],
+      "transform_name": "T_flange_camera",
+      "transform": [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0]
+      ]
+    },
+    {
+      "role": "external",
+      "serial": 0,
+      "view": "LEFT rectified",
+      "image_size": [1280, 720],
+      "camera_disable_self_calib": true,
+      "translation_units": "meters",
+      "K": [
+        [540.0, 0.0, 640.0],
+        [0.0, 540.0, 360.0],
+        [0.0, 0.0, 1.0]
+      ],
+      "transform_name": "T_base_camera",
+      "transform": [
+        [1.0, 0.0, 0.0, 0.35],
+        [0.0, 1.0, 0.0, -0.50],
+        [0.0, 0.0, 1.0, 0.58],
+        [0.0, 0.0, 0.0, 1.0]
+      ]
+    }
+  ],
+  "table_guard": {
+    "enabled": true,
+    "table_z_m": 0.0,
+    "clearance_m": 0.0,
+    "tool_radius_m": 0.0,
+    "scope": "controller_ee_only",
+    "nominal_axial_length_m": 0.15
+  },
+  "camera_depth_mode": "NEURAL",
+  "camera_confidence_threshold": 70,
+  "calibration_review": {
+    "status": "pending_revalidation",
+    "reason": "Replace placeholder intrinsics, extrinsics, and table_z_m with your calibrated setup before enabling --allow-motion."
+  },
+  "motion_speed_m_s": 0.3
+}

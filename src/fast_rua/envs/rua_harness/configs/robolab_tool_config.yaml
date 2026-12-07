@@ -1,0 +1,10 @@
+tools:
+  - class_name: fast_rua.envs.tool.EnvironmentTool
+    config:
+      type: native
+      env_class: fast_rua.envs.rua_harness.robolab_env.RuaHarnessRoboLabEnv
+      server_n: ${oc.env:ROBOLAB_SERVER_N}
+      apps_per_gpu: ${oc.env:ROBOLAB_APPS_PER_GPU,4}
+      max_turns: ${oc.env:RUA_HARNESS_RL_MAX_TURNS,40}
+      budget_s: ${oc.env:RUA_HARNESS_RL_BUDGET_S,7200}
+      log_dir: ${oc.env:FAST_RUA_LOG_DIR}
