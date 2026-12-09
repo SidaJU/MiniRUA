@@ -53,7 +53,10 @@ def _timed(metric):
 
 def task_of(suite_name: str, index: int):
     """(task, its initial states, the path of its BDDL file) from LIBERO-PRO's registry."""
-    from liberopro.liberopro import benchmark, get_libero_path
+    try:
+        from liberopro.liberopro import benchmark, get_libero_path
+    except ImportError:
+        from libero.libero import benchmark, get_libero_path
 
     suites = benchmark.get_benchmark_dict()
     if suite_name not in suites:
@@ -70,8 +73,12 @@ def task_of(suite_name: str, index: int):
 def make(bddl: str, steps: int, size: int = P.IMAGE_SIZE, embodiment: str | None = None, render: bool = True):
     """LIBERO's off-screen environment for episodes of ``steps`` control steps (pictures are rendered on
     demand only, not every step)."""
-    from liberopro.liberopro.envs import OffScreenRenderEnv
-    from liberopro.liberopro.envs.env_wrapper import ControlEnv
+    try:
+        from liberopro.liberopro.envs import OffScreenRenderEnv
+        from liberopro.liberopro.envs.env_wrapper import ControlEnv
+    except ImportError:
+        from libero.libero.envs import OffScreenRenderEnv
+        from libero.libero.envs.env_wrapper import ControlEnv
 
     embodiment = embodiment or os.environ.get("RUA_HARNESS_LIBERO_ROBOT", "panda")
     if embodiment not in ("panda", "droid"):
@@ -188,12 +195,20 @@ class LiberoSim:
         import mujoco
 
         m = self.model
-        self.site_id = m.site(GRIP_SITE).id
+        try:
+            self.site_id = m.site(GRIP_SITE).id
+        except KeyError:
+            self.site_id = m.site("gripper0_grip_site").id
         self.link0_id = m.body(ARM_BASE_BODY).id
         self.shoulder_id = m.body(SHOULDER_BODY).id
         finger_joints = ("gripper0_right_finger_joint", "gripper0_right_right_outer_knuckle_joint") if self.embodiment == "droid" else FINGER_JOINTS
-        self.finger_qpos = [int(m.jnt_qposadr[m.joint(j).id]) for j in finger_joints]
-        self.finger_dof = [int(m.jnt_dofadr[m.joint(j).id]) for j in finger_joints]
+        try:
+            self.finger_qpos = [int(m.jnt_qposadr[m.joint(j).id]) for j in finger_joints]
+            self.finger_dof = [int(m.jnt_dofadr[m.joint(j).id]) for j in finger_joints]
+        except KeyError:
+            finger_joints = ("gripper0_finger_joint1", "gripper0_finger_joint2")
+            self.finger_qpos = [int(m.jnt_qposadr[m.joint(j).id]) for j in finger_joints]
+            self.finger_dof = [int(m.jnt_dofadr[m.joint(j).id]) for j in finger_joints]
         self.cam_ids = {cam: m.camera(name).id for cam, name in P.CAMERAS.items()}
         robot = []
         for g in range(m.ngeom):

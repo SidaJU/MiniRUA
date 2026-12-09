@@ -30,7 +30,13 @@ class Robot(Arm):
         robot = sim.rs.robots[0]
         if int(sim.rs.action_dim) != 7:
             raise RuntimeError(f"unexpected action dim {sim.rs.action_dim}")
-        super().__init__(sim, robot.composite_controller.part_controllers["right"], robot.gripper["right"], log=log)
+        if hasattr(robot, "composite_controller"):
+            arm_ctrl = robot.composite_controller.part_controllers["right"]
+            gripper = robot.gripper["right"]
+        else:
+            arm_ctrl = robot.controller
+            gripper = robot.gripper
+        super().__init__(sim, arm_ctrl, gripper, log=log)
 
     def action(self, arm6: np.ndarray, grip: float, **extra) -> np.ndarray:
         out = np.zeros(7)

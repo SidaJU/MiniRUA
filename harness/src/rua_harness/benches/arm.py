@@ -434,8 +434,9 @@ class Arm:
     def __init__(self, sim, osc, gripper_model, log=None):
         self.sim = sim
         self.log = log or (lambda row: None)
-        if osc.name != "OSC_POSE" or osc.input_type != "delta":
-            raise RuntimeError(f"unexpected arm controller: {osc.name} {osc.input_type}")
+        input_type = getattr(osc, "input_type", "delta" if getattr(osc, "use_delta", False) else "unknown")
+        if osc.name != "OSC_POSE" or input_type != "delta":
+            raise RuntimeError(f"unexpected arm controller: {osc.name} {input_type}")
         self.osc = osc
         self.gripper_model = gripper_model
         self.scale = np.abs(osc.output_max - osc.output_min) / np.abs(osc.input_max - osc.input_min)
@@ -540,7 +541,7 @@ class Arm:
         # the OSC takes its deltas in the frame of its origin site, whose orientation it keeps in MuJoCo's
         # world frame: turn link0-frame vectors with link0's world orientation (not the episode frame's)
         link0_world = self.sim.data.xmat[self.sim.link0_id].reshape(3, 3)
-        to_origin = np.asarray(osc.origin_ori, float).T @ link0_world
+        to_origin = np.asarray(getattr(osc, "origin_ori", np.eye(3)), float).T @ link0_world
         delta = np.concatenate([to_origin @ (goal_p - now[:3, 3]), to_origin @ rotvec(goal_r @ now[:3, :3].T)])
         return np.clip((delta - self.out_mid) / self.scale + self.in_mid, osc.input_min, osc.input_max)
 
@@ -930,11 +931,24 @@ def check_tool_axes(model, data, site_id: int, site_to_tool: np.ndarray = PANDA_
     """The tool axes must match the hand: y along the line between the finger pads, x pointing from
     the hand out between them."""
     m, d = model, data
-    ends = [d.geom_xpos[m.geom(name).id].copy() for name in pads]
+    def _geom_id(name: str) -> int:
+        try:
+            return m.geom(name).id
+        except KeyError:
+            return m.geom(name.replace("gripper0_right_", "gripper0_")).id
+    def _body_id(name: str) -> int:
+        for cand in (name, name.replace("gripper0_right_right_", "gripper0_right_"),
+                     name.replace("gripper0_right_", "gripper0_"), "gripper0_right_gripper", "robot0_right_hand"):
+            try:
+                return m.body(cand).id
+            except KeyError:
+                continue
+        raise KeyError(name)
+    ends = [d.geom_xpos[_geom_id(name)].copy() for name in pads]
     site = d.site_xpos[site_id]
     tool = d.site_xmat[site_id].reshape(3, 3) @ site_to_tool
     line = (ends[0] - ends[1]) / max(1e-9, float(np.linalg.norm(ends[0] - ends[1])))
-    base = d.xpos[m.body(hand).id]
+    base = d.xpos[_body_id(hand)]
     out = (site - base) / max(1e-9, float(np.linalg.norm(site - base)))
     if abs(float(line @ tool[:, 1])) < 0.95 or float(out @ tool[:, 0]) < 0.95:
         raise RuntimeError(f"tool axes do not match the gripper: finger line . y = {float(line @ tool[:, 1]):.2f}, "
