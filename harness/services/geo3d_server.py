@@ -1,0 +1,467 @@
+"""Geo3D HTTP server for MiniRUA: RGB-only metric depth & surface normal estimation (Stage 1)
+and incremental 3DGS scene memory (Stage 2) powered by VGGT-1B.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import threading
+import time
+import zlib
+
+import cv2
+import numpy as np
+from PIL import Image
+import torch
+import torch.nn.functional as F
+
+from vggt.models.vggt import VGGT
+from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+
+from gs_memory import OnlineGaussianScene, look_at_gl_pose
+
+
+def _b64_to_rgb(b64_str: str) -> np.ndarray:
+    raw = base64.b64decode(b64_str)
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    return np.asarray(img, dtype=np.uint8)
+
+
+def _arr_to_zb64(arr: np.ndarray) -> str:
+    raw = np.ascontiguousarray(arr, dtype=np.float32).tobytes()
+    return base64.b64encode(zlib.compress(raw, level=1)).decode("ascii")
+
+
+def _compute_world_normals(
+    depth: np.ndarray,
+    pose_c2w_gl: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+) -> np.ndarray:
+    """Compute unit surface normals in world/arm frame from a metric depth map."""
+    H, W = depth.shape
+    # Smooth depth slightly before finite differences to suppress pixel discretization noise
+    d_smooth = cv2.GaussianBlur(depth.astype(np.float32), (5, 5), 1.0)
+    u = np.arange(W, dtype=np.float32)[None, :]
+    v = np.arange(H, dtype=np.float32)[:, None]
+
+    # OpenGL camera coordinates: x right, y up, -z forward
+    x_cam = (u - cx) / fx * d_smooth
+    y_cam = -(v - cy) / fy * d_smooth
+    z_cam = -d_smooth
+    pts_cam = np.stack([x_cam, y_cam, z_cam], axis=-1)  # (H, W, 3)
+
+    R = pose_c2w_gl[:3, :3].astype(np.float32)
+    t = pose_c2w_gl[:3, 3].astype(np.float32)
+    pts_world = pts_cam @ R.T + t
+
+    # Central differences
+    dx = np.zeros_like(pts_world)
+    dy = np.zeros_like(pts_world)
+    dx[:, 1:-1, :] = pts_world[:, 2:, :] - pts_world[:, :-2, :]
+    dy[1:-1, :, :] = pts_world[2:, :, :] - pts_world[:-2, :, :]
+
+    # Screen-space right (dx) x down (dy): in OpenGL camera, cross(right, down) points -z (into scene),
+    # so cross(dy, dx) points toward camera (+z_cam / upward on tabletop)
+    normals = np.cross(dy, dx)
+    norm = np.linalg.norm(normals, axis=-1, keepdims=True)
+    normals = normals / np.maximum(norm, 1e-8)
+
+    # Ensure normal faces toward the camera center
+    view_dir = t[None, None, :] - pts_world
+    dot = np.sum(normals * view_dir, axis=-1, keepdims=True)
+    normals = np.where(dot < 0, -normals, normals)
+    normals[d_smooth <= 0.02] = 0.0
+    return normals.astype(np.float32)
+
+
+def _ray_plane_z0(
+    pose: np.ndarray, fx: float, fy: float, cx: float, cy: float, H: int, W: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    u = np.arange(W, dtype=np.float32)[None, :]
+    v = np.arange(H, dtype=np.float32)[:, None]
+    xc = (u - cx) / fx
+    yc = -(v - cy) / fy
+    zc = -np.ones_like(xc)
+    R = pose[:3, :3].astype(np.float32)
+    t = pose[:3, 3].astype(np.float32)
+    dx_w = R[0, 0] * xc + R[0, 1] * yc + R[0, 2] * zc
+    dy_w = R[1, 0] * xc + R[1, 1] * yc + R[1, 2] * zc
+    dz_w = R[2, 0] * xc + R[2, 1] * yc + R[2, 2] * zc
+    d = np.where(dz_w < -0.05, -t[2] / np.minimum(dz_w, -0.05), np.nan)
+    return d, t[0] + d * dx_w, t[1] + d * dy_w
+
+
+def _ransac_table_align(pr_d: np.ndarray, normals: np.ndarray, pose: np.ndarray, fx: float, fy: float, cx: float, cy: float) -> np.ndarray:
+    """Align predicted depth to metric scale+shift using flat tabletop pixels (z=0) via RANSAC."""
+    H, W = pr_d.shape
+    d_z0, xw, yw = _ray_plane_z0(pose, fx, fy, cx, cy, H, W)
+    ws = (xw >= 0.15) & (xw <= 0.85) & (yw >= -0.45) & (yw <= 0.45)
+    mask = ws & (np.abs(normals[..., 2]) > 0.40) & np.isfinite(d_z0) & (d_z0 > 0.10) & (d_z0 < 1.8) & (pr_d > 0.05)
+    n_pts = int(mask.sum())
+    if n_pts < 100:
+        return pr_d
+    # Subsample up to 4000 points for fast RANSAC
+    ys, xs = np.where(mask)
+    step = max(1, len(ys) // 4000)
+    x = pr_d[ys[::step], xs[::step]].astype(np.float64)
+    y = d_z0[ys[::step], xs[::step]].astype(np.float64)
+
+    # If depth range is narrow (e.g. wrist looking straight down), 2-param fit is ill-conditioned: use scale-only!
+    if float(np.std(x)) < 0.08:
+        s = float(np.median(y / np.maximum(x, 1e-4)))
+        if 0.2 <= s <= 3.5:
+            return np.clip(s * pr_d.astype(np.float64), 0.02, 5.0).astype(np.float32)
+        return pr_d
+
+    rng = np.random.default_rng(0)
+    best_inliers = None
+    best_cnt = 0
+    for _ in range(80):
+        idx = rng.choice(len(x), size=2, replace=False)
+        x1, x2 = x[idx[0]], x[idx[1]]
+        if abs(x2 - x1) < 0.05:
+            continue
+        a = (y[idx[1]] - y[idx[0]]) / (x2 - x1)
+        if not (0.5 <= a <= 2.2):
+            continue
+        b = y[idx[0]] - a * x1
+        if abs(b) > 0.4:
+            continue
+        inliers = np.abs(a * x + b - y) < 0.025  # 2.5 cm tolerance
+        cnt = int(inliers.sum())
+        if cnt > best_cnt:
+            best_cnt = cnt
+            best_inliers = inliers
+
+    if best_inliers is not None and best_cnt >= 50:
+        a, b = np.polyfit(x[best_inliers], y[best_inliers], 1)
+        if 0.5 <= a <= 2.2 and abs(b) <= 0.4:
+            return np.clip(a * pr_d.astype(np.float64) + b, 0.02, 5.0).astype(np.float32)
+    s = float(np.median(y / np.maximum(x, 1e-4)))
+    return np.clip(s * pr_d.astype(np.float64), 0.02, 5.0).astype(np.float32)
+
+
+class Geo3DEngine:
+    def __init__(self, checkpoint: Path, img_size: int = 392):
+        self.checkpoint = checkpoint
+        self.img_size = img_size
+        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        self.lock = threading.Lock()
+        self.gs_scenes: dict[str, OnlineGaussianScene] = {}
+        t0 = time.monotonic()
+        self.model = VGGT()
+        state = torch.load(str(checkpoint), map_location="cpu", weights_only=True)
+        self.model.load_state_dict(state)
+        self.model = self.model.to(self.device).eval()
+        self.model.aggregator.to(dtype=torch.bfloat16)
+        # Warmup
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _ = self.model(torch.zeros(1, 2, 3, img_size, img_size, device=self.device))
+        self.load_s = round(time.monotonic() - t0, 2)
+        print(f"[Geo3D] VGGT-1B ready in {self.load_s}s on {self.device}", flush=True)
+
+    def predict_depth(self, views: list[dict]) -> dict:
+        t0 = time.monotonic()
+        S = len(views)
+        if S == 0:
+            raise ValueError("views must be non-empty")
+
+        imgs_t = []
+        orig_shapes = []
+        gt_centers = []
+        for v in views:
+            rgb = _b64_to_rgb(v["image_b64"])
+            H, W = rgb.shape[:2]
+            orig_shapes.append((H, W))
+            gt_pose = np.asarray(v["pose"], dtype=np.float64)
+            gt_centers.append(gt_pose[:3, 3])
+            t_img = torch.from_numpy(rgb).permute(2, 0, 1).float() / 255.0
+            t_img = F.interpolate(
+                t_img.unsqueeze(0), size=(self.img_size, self.img_size), mode="bilinear", align_corners=False
+            )[0]
+            imgs_t.append(t_img)
+
+        batch = torch.stack(imgs_t, dim=0).unsqueeze(0).to(self.device)  # [1, S, 3, H', W']
+        with self.lock, torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out = self.model(batch)
+            depth_pred = out["depth"][0, :, :, :, 0].float()  # [S, H', W']
+            conf_pred = out["depth_conf"][0].float()  # [S, H', W']
+            extri, _ = pose_encoding_to_extri_intri(
+                out["pose_enc"], image_size_hw=(self.img_size, self.img_size), build_intrinsics=False
+            )
+            extri_np = extri[0].float().cpu().numpy()  # [S, 3, 4] world-to-cam
+
+        # Compute metric scale from known multi-camera baseline when S >= 2
+        scale = 1.0
+        if S >= 2:
+            pred_centers = [-extri_np[i, :3, :3].T @ extri_np[i, :3, 3] for i in range(S)]
+            gt_dists, pred_dists = [], []
+            for i in range(S):
+                for j in range(i + 1, S):
+                    dg = float(np.linalg.norm(gt_centers[i] - gt_centers[j]))
+                    dp = float(np.linalg.norm(pred_centers[i] - pred_centers[j]))
+                    if dg > 0.05 and dp > 1e-4:
+                        gt_dists.append(dg)
+                        pred_dists.append(dp)
+            if gt_dists:
+                scale = float(np.median(np.array(gt_dists) / np.array(pred_dists)))
+
+        # Optional per-view anchor depth (e.g. known hand/robot points) can further refine scale
+        results_raw = []
+        for i, v in enumerate(views):
+            H, W = orig_shapes[i]
+            d_i = F.interpolate(
+                depth_pred[i : i + 1].unsqueeze(0), size=(H, W), mode="bilinear", align_corners=False
+            )[0, 0].cpu().numpy()
+            c_i = F.interpolate(
+                conf_pred[i : i + 1].unsqueeze(0), size=(H, W), mode="bilinear", align_corners=False
+            )[0, 0].cpu().numpy()
+
+            d_metric = np.clip(d_i * scale, 0.02, 8.0).astype(np.float32)
+            pose = np.asarray(v["pose"], dtype=np.float64)
+            fx = float(v.get("fx", v["focal"]))
+            fy = float(v.get("fy", v["focal"]))
+            cx = float(v.get("cx", (W - 1) / 2.0))
+            cy = float(v.get("cy", (H - 1) / 2.0))
+            normals = _compute_world_normals(d_metric, pose, fx, fy, cx, cy)
+            if v.get("table_align", True):
+                d_metric = _ransac_table_align(d_metric, normals, pose, fx, fy, cx, cy)
+                normals = _compute_world_normals(d_metric, pose, fx, fy, cx, cy)
+
+            results_raw.append({
+                "name": v["name"],
+                "depth": d_metric,
+                "conf": c_i,
+                "normal": normals,
+                "pose": pose,
+                "fx": fx, "fy": fy, "cx": cx, "cy": cy,
+                "H": H, "W": W,
+            })
+
+        results = {}
+        for r in results_raw:
+            results[r["name"]] = {
+                "depth_b64": _arr_to_zb64(r["depth"]),
+                "conf_b64": _arr_to_zb64(r["conf"]),
+                "normal_b64": _arr_to_zb64(r["normal"]),
+                "height": r["H"],
+                "width": r["W"],
+            }
+
+        return {
+            "ok": True,
+            "scale": scale,
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "views": results,
+        }
+
+    def gs_update(self, scene_id: str, views: list[dict], steps: int = 80, use_gs_depth: bool = True) -> dict:
+        if steps == 80 and os.environ.get("RUA_GS_STEPS"):
+            steps = int(os.environ["RUA_GS_STEPS"])
+        pred = self.predict_depth(views)
+        gs_inputs = []
+        for v in views:
+            name = v["name"]
+            rgb = _b64_to_rgb(v["image_b64"])
+            H, W = rgb.shape[:2]
+            pr_depth = np.frombuffer(zlib.decompress(base64.b64decode(pred["views"][name]["depth_b64"])), dtype=np.float32).reshape(H, W)
+            pr_normal = np.frombuffer(zlib.decompress(base64.b64decode(pred["views"][name]["normal_b64"])), dtype=np.float32).reshape(H, W, 3)
+            robot_mask = np.zeros((H, W), dtype=bool)
+            if v.get("robot_b64"):
+                raw_r = zlib.decompress(base64.b64decode(v["robot_b64"]))
+                robot_mask = np.frombuffer(raw_r, dtype=np.uint8).reshape(H, W) > 0
+            pose = np.asarray(v["pose"], dtype=np.float64)
+            fx = float(v.get("fx", v["focal"]))
+            fy = float(v.get("fy", v["focal"]))
+            cx = float(v.get("cx", (W - 1) / 2.0))
+            cy = float(v.get("cy", (H - 1) / 2.0))
+            gs_inputs.append({
+                "name": name, "image": rgb, "depth": pr_depth, "normal": pr_normal, "robot": robot_mask,
+                "pose": pose, "fx": fx, "fy": fy, "cx": cx, "cy": cy, "H": H, "W": W,
+            })
+
+        with self.lock:
+            scene = self.gs_scenes.get(scene_id)
+            if scene is None:
+                scene = OnlineGaussianScene(self.device)
+                self.gs_scenes[scene_id] = scene
+            stats = scene.update(gs_inputs, steps=steps)
+
+            if use_gs_depth:
+                for item in gs_inputs:
+                    name = item["name"]
+                    _, gs_d = scene.render_view(
+                        item["pose"], item["fx"], item["fy"], item["cx"], item["cy"], item["W"], item["H"]
+                    )
+                    # Blend: use 3DGS depth where rendered coverage is valid (> 0.05m), fallback to VGGT
+                    merged_d = np.where(gs_d > 0.05, gs_d, item["depth"]).astype(np.float32)
+                    normals = _compute_world_normals(
+                        merged_d, item["pose"], item["fx"], item["fy"], item["cx"], item["cy"]
+                    )
+                    pred["views"][name]["depth_b64"] = _arr_to_zb64(merged_d)
+                    pred["views"][name]["normal_b64"] = _arr_to_zb64(normals)
+
+        pred["gs"] = stats
+        return pred
+
+    def gs_render(
+        self,
+        scene_id: str,
+        *,
+        pos: list[float] | None = None,
+        look_at: list[float] | None = None,
+        pose: list[list[float]] | None = None,
+        focal: float = 480.0,
+        width: int = 512,
+        height: int = 512,
+    ) -> dict:
+        with self.lock:
+            scene = self.gs_scenes.get(scene_id)
+            if scene is None or scene.means3D is None:
+                raise ValueError(f"3DGS scene {scene_id!r} not initialized")
+            if pose is not None:
+                pose_arr = np.asarray(pose, dtype=np.float32)
+            elif pos is not None and look_at is not None:
+                pose_arr = look_at_gl_pose(np.asarray(pos, dtype=np.float32), np.asarray(look_at, dtype=np.float32))
+            else:
+                raise ValueError("Provide either pose or (pos and look_at)")
+            cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+            rgb, depth = scene.render_view(pose_arr, focal, focal, cx, cy, width, height)
+            normals = _compute_world_normals(depth, pose_arr, focal, focal, cx, cy)
+
+        buf = io.BytesIO()
+        Image.fromarray(rgb).save(buf, format="PNG")
+        return {
+            "ok": True,
+            "rgb_b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+            "depth_b64": _arr_to_zb64(depth),
+            "normal_b64": _arr_to_zb64(normals),
+            "width": width,
+            "height": height,
+            "num_gaussians": int(scene.means3D.shape[0]),
+            "num_keyframes": len(scene.keyframes),
+            "psnr": round(scene.last_psnr, 2),
+        }
+
+    def gs_reset(self, scene_id: str) -> dict:
+        with self.lock:
+            existed = self.gs_scenes.pop(scene_id, None) is not None
+        return {"ok": True, "removed": existed}
+
+    def gs_save(self, scene_id: str, path: str) -> dict:
+        with self.lock:
+            scene = self.gs_scenes.get(scene_id)
+            if scene is None:
+                raise ValueError(f"3DGS scene {scene_id!r} not initialized")
+            return scene.save_snapshot(path)
+
+    def gs_load(self, scene_id: str, path: str) -> dict:
+        with self.lock:
+            scene = self.gs_scenes.get(scene_id)
+            if scene is None:
+                scene = OnlineGaussianScene(self.device)
+                self.gs_scenes[scene_id] = scene
+            return scene.load_snapshot(path)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--port", type=int, default=18310)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--checkpoint", type=Path, default=Path("/pfs/slfan/SIDAZHU/models/VGGT-1B/model.pt"))
+    ap.add_argument("--img-size", type=int, default=392)
+    ap.add_argument("--pid-file", type=Path, default=None)
+    args = ap.parse_args()
+
+    engine = Geo3DEngine(args.checkpoint, img_size=args.img_size)
+    if args.pid_file is not None:
+        args.pid_file.parent.mkdir(parents=True, exist_ok=True)
+        args.pid_file.write_text(str(os.getpid()) + "\n")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self.reply(200, {"ok": True, "model": "VGGT-1B", "load_s": engine.load_s})
+            else:
+                self.reply(404, {"ok": False, "error": "not found"})
+
+        def do_POST(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                if self.path == "/predict_depth":
+                    res = engine.predict_depth(body["views"])
+                    self.reply(200, res)
+                elif self.path == "/gs_update":
+                    res = engine.gs_update(
+                        body["scene_id"],
+                        body["views"],
+                        steps=int(body.get("steps", 80)),
+                        use_gs_depth=bool(body.get("use_gs_depth", True)),
+                    )
+                    self.reply(200, res)
+                elif self.path == "/gs_render":
+                    res = engine.gs_render(
+                        body["scene_id"],
+                        pos=body.get("pos"),
+                        look_at=body.get("look_at"),
+                        pose=body.get("pose"),
+                        focal=float(body.get("focal", 480.0)),
+                        width=int(body.get("width", 512)),
+                        height=int(body.get("height", 512)),
+                    )
+                    self.reply(200, res)
+                elif self.path == "/gs_reset":
+                    res = engine.gs_reset(body["scene_id"])
+                    self.reply(200, res)
+                elif self.path == "/gs_save":
+                    res = engine.gs_save(body["scene_id"], body["path"])
+                    self.reply(200, res)
+                elif self.path == "/gs_load":
+                    res = engine.gs_load(body["scene_id"], body["path"])
+                    self.reply(200, res)
+                else:
+                    self.reply(404, {"ok": False, "error": f"unknown path {self.path}"})
+            except Exception as exc:
+                self.reply(500, {"ok": False, "error": str(exc)})
+
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+
+    def _stop(signum, _frame):
+        print(f"[Geo3D] signal {signum}: shutting down", flush=True)
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    print(f"[Geo3D] listening on http://{args.host}:{args.port}", flush=True)
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

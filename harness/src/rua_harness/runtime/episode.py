@@ -92,6 +92,8 @@ class Settings:
     cell_idle_s: float = 150.0
     cell_total_s: float = 1800.0
     sam3_url: str = ""
+    geo3d_url: str = ""
+    depth_source: str = "sim"
     #: RoboTwin 2.0: off (the default, as in our tests), perception works from the colour pictures and the
     #: camera models alone, as on RoboDojo (and the system prompt's ``*.rgb.md`` parts say so); on, it reads
     #: the depth pictures

@@ -349,7 +349,11 @@ class ArmSession(BenchSession):
         rec.event({"kind": "sim_open", **{k: v for k, v in opened.items() if k not in ("ok", "status")},
                    **self.server_facts()})
         scene = self._scene(settings)
-        self.host = self.host_class(self, opened, scene=scene, log=rec.event, attach=attach, on_rows=self._rows)
+        self.host = self.host_class(
+            self, opened, scene=scene, log=rec.event, attach=attach, on_rows=self._rows,
+            geo3d_url=getattr(settings, "geo3d_url", ""),
+            depth_source=getattr(settings, "depth_source", "sim"),
+        )
         self.perception = scene is not None
         self.first = self.host.pictures()
 

@@ -30,7 +30,7 @@ from .session import SimError, SimRefused
 
 #: what every arm benchmark's robot answers (method ``_<name>``)
 ARM_CALLS = ("goto", "arc", "gripper", "home", "wait", "find", "measure", "to_world", "to_pixel", "task", "state",
-             "image", "depth", "look", "camera", "things")
+             "image", "depth", "look", "camera", "things", "surface", "gs_look", "gs_stats")
 #: the fingers stop closing farther apart than this when they hold something (m)
 HOLD_MIN_M = 0.004
 #: in a light hold (``light_hold``), a gap within this much (m) of the one the fingers are set at: they hold nothing
@@ -193,7 +193,8 @@ class ArmHost:
 
     def __init__(self, session, opened: dict, *, scene=None, log: Callable[[dict], None] | None = None,
                  attach: Callable[[str, np.ndarray, str], None] | None = None,
-                 on_rows: Callable[[np.ndarray], None] | None = None):
+                 on_rows: Callable[[np.ndarray], None] | None = None,
+                 geo3d_url: str = "", depth_source: str = "sim"):
         self.session = session  # .call(op, **args), .step, .step_limit, .over, .fail(), .over_reason()
         self.log = log or (lambda event: None)
         self.attach = attach or (lambda kind, image, caption: None)
@@ -218,6 +219,15 @@ class ArmHost:
         self.dropped = False  # what the hand held slipped out during the current call
         self.swung: list[list] = []  # [a point on a line, its direction, degrees arcs holding on turned about it]
         self.scene = scene
+        self.depth_source = (depth_source or "sim").strip().lower()
+        self.geo3d = None
+        if self.depth_source != "sim" and geo3d_url:
+            from ..vision.geo3d_client import Geo3DClient
+            self.geo3d = Geo3DClient(geo3d_url)
+        self._normals: dict[str, np.ndarray] = {}
+        self._depth_conf: dict[str, np.ndarray] = {}
+        self._gs_scene_id = f"ep_{id(self)}"
+        self._gs_stats_cache: dict[str, Any] = {}
         self._views: tuple[int | None, dict[str, DepthView]] | None = None
         if scene is not None:
             scene.bind(self.views, hand=self._tcp)
@@ -690,6 +700,31 @@ class ArmHost:
         step = self.session.step
         if self._views is None or self._views[0] != step:
             obs = self._call("observe", cams=list(self.cams), robot_mask=True)["obs"]
+            pred_views = None
+            if self.depth_source != "sim" and self.geo3d is not None:
+                payload = []
+                for cam, image in obs["images"].items():
+                    c = obs["cameras"][cam]
+                    item = {
+                        "name": cam,
+                        "image": image,
+                        "pose": np.asarray(c["pose"], float),
+                        "focal": float(c["focal"]),
+                    }
+                    r_mask = obs["robot"].get(cam)
+                    if r_mask is not None:
+                        item["robot"] = np.asarray(r_mask, bool)
+                    payload.append(item)
+                if self.depth_source == "gs":
+                    geo_res = self.geo3d.gs_update(self._gs_scene_id, payload)
+                    self._gs_stats_cache = dict(geo_res.get("gs") or {})
+                    self.log({"kind": "gs_update", **self._gs_stats_cache})
+                else:
+                    geo_res = self.geo3d.predict_depth(payload)
+                    self.log({"kind": "geo3d_predict", "source": self.depth_source,
+                              "scale": round(geo_res["scale"], 4), "elapsed_ms": geo_res["elapsed_ms"]})
+                pred_views = geo_res["views"]
+
             views = {}
             for cam, image in obs["images"].items():
                 c = obs["cameras"][cam]
@@ -698,7 +733,13 @@ class ArmHost:
                 robot = obs["robot"].get(cam)
                 if robot is None:
                     robot = np.zeros(image.shape[:2], bool)
-                views[cam] = DepthView(cam, image, obs["depth"][cam], camera, np.asarray(robot, bool),
+                if pred_views is not None and cam in pred_views:
+                    depth_arr = pred_views[cam]["depth"]
+                    self._normals[cam] = pred_views[cam]["normal"]
+                    self._depth_conf[cam] = pred_views[cam]["conf"]
+                else:
+                    depth_arr = obs["depth"][cam]
+                views[cam] = DepthView(cam, image, depth_arr, camera, np.asarray(robot, bool),
                                        step=int(obs["step"]))
             self._views = (step, views)
         return self._views[1]
@@ -733,6 +774,37 @@ class ArmHost:
 
     def _depth(self, cam):
         return self.views()[self.check_cam(cam)].depth.copy()
+
+    def _surface(self, cam, xy):
+        cam = self.check_cam(cam)
+        views = self.views()
+        if cam not in self._normals:
+            v = views[cam]
+            from ...services.geo3d_server import _compute_world_normals
+            self._normals[cam] = _compute_world_normals(
+                v.depth, v.camera.pose, v.camera.fx, v.camera.fy, v.camera.cx, v.camera.cy
+            )
+        from ..vision.geo3d_client import summarize_surface
+        return summarize_surface(self._normals[cam], views[cam].depth, xy)
+
+    def _gs_look(self, pos, look_at, *, focal=480.0, note=None):
+        if self.geo3d is None or self.depth_source != "gs":
+            raise Refused("gs_look requires depth_source='gs' and geo3d_url")
+        self.views()
+        res = self.geo3d.gs_render(
+            self._gs_scene_id,
+            pos=[float(v) for v in pos],
+            look_at=[float(v) for v in look_at],
+            focal=float(focal),
+        )
+        cap = f"virtual 3DGS view from {tuple(round(float(v), 3) for v in pos)} -> {tuple(round(float(v), 3) for v in look_at)}"
+        if note:
+            cap += f": {note}"
+        self.attach("gs_virtual", res["rgb"], cap)
+        return {"ok": True, "num_gaussians": res["num_gaussians"], "psnr": res["psnr"]}
+
+    def _gs_stats(self):
+        return dict(self._gs_stats_cache)
 
     def _camera(self, cam):
         return self.views()[self.check_cam(cam)].camera.info()

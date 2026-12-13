@@ -115,6 +115,18 @@ class Robot:
         axis."""
         return self._call("depth", (cam,), {})
 
+    def surface(self, cam, xy):
+        """Local surface normal, tilt_deg, flatness, and recommended approach angles at pixel (x, y)."""
+        return self._call("surface", (cam, xy), {})
+
+    def gs_look(self, pos, look_at, *, focal=480.0, note=None):
+        """Render a virtual camera view from the online 3DGS scene memory without moving the robot."""
+        return self._call("gs_look", (pos, look_at), dict(focal=focal, note=note))
+
+    def gs_stats(self):
+        """Return current online 3DGS scene stats (num_gaussians, num_keyframes, psnr)."""
+        return self._call("gs_stats", (), {})
+
     def look(self, cams="all", *, grid=False, marks=None, masks=None, crop=None, zoom=None, tile=False,
              note=None):
         """Attach the current picture(s) to this cell's result, so you can see them.
@@ -139,5 +151,5 @@ class Robot:
         return self._call("things", (), {})
 
     def __repr__(self) -> str:
-        return ("robot: goto, arc, gripper, home, wait | find, measure, to_world, to_pixel | "
-                "task, state, image, depth, look, camera, things")
+        return ("robot: goto, arc, gripper, home, wait | find, measure, surface, to_world, to_pixel | "
+                "task, state, image, depth, look, gs_look, gs_stats, camera, things")
