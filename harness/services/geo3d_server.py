@@ -173,6 +173,9 @@ class Geo3DEngine:
         self.default_gs_steps = int(os.environ.get("RUA_GS_STEPS", "240"))
         self.init_gs_steps = int(os.environ.get("RUA_GS_INIT_STEPS", "24"))
         self.async_gs = os.environ.get("RUA_GS_ASYNC", "1") != "0"
+        self.continuous_gs = os.environ.get("RUA_GS_CONTINUOUS", "1") == "1"
+        self.continuous_max_steps = int(os.environ.get("RUA_GS_CONTINUOUS_MAX_STEPS", "6000"))
+        self._active_scene_id: str | None = None
         self.multiview_vggt = os.environ.get("RUA_VGGT_MULTIVIEW", "1") == "1"
         self.max_vggt_refs = int(os.environ.get("RUA_VGGT_MAX_REFS", "4"))
         self.vggt_ref_views: dict[str, list[dict]] = {}
@@ -184,7 +187,7 @@ class Geo3DEngine:
         print(
             f"[Geo3D] VGGT-1B ready in {self.load_s}s on {self.device} "
             f"(gs_steps={self.default_gs_steps}, init_steps={self.init_gs_steps}, "
-            f"async={self.async_gs}, multiview_vggt={self.multiview_vggt})",
+            f"async={self.async_gs}, continuous={self.continuous_gs}, multiview_vggt={self.multiview_vggt})",
             flush=True,
         )
 
@@ -268,7 +271,7 @@ class Geo3DEngine:
                     print(f"[Geo3D] bg stream error ({scene_id}): {exc}", flush=True)
                 continue
 
-            # 2. Otherwise refine any scene with pending optimization steps in short 20-step chunks
+            # 2. Refine any scene with pending optimization steps in short 20-step chunks
             did_work = False
             with self.lock:
                 scene_ids = list(self.gs_scenes.keys())
@@ -284,6 +287,24 @@ class Geo3DEngine:
                             scene.pending_opt_steps = 0
                         did_work = True
                         break
+
+            # 3. Continuous non-sleeping refinement on the active scene when idle
+            if not did_work and self.continuous_gs and self._active_scene_id is not None:
+                with self.lock:
+                    scene = self.gs_scenes.get(self._active_scene_id)
+                    if (
+                        scene is not None
+                        and scene.means3D is not None
+                        and scene.keyframes
+                        and scene.total_opt_steps < self.continuous_max_steps
+                    ):
+                        try:
+                            scene.optimize_chunk(20)
+                        except Exception as exc:
+                            print(f"[Geo3D] bg continuous opt error ({self._active_scene_id}): {exc}", flush=True)
+                            self._active_scene_id = None
+                        did_work = True
+
             if not did_work:
                 time.sleep(0.02)
 
@@ -397,6 +418,7 @@ class Geo3DEngine:
         gs_inputs = self._prepare_gs_inputs(views, pred)
 
         with self.lock:
+            self._active_scene_id = scene_id
             scene = self.gs_scenes.get(scene_id)
             if scene is None:
                 scene = OnlineGaussianScene(self.device)
@@ -461,6 +483,7 @@ class Geo3DEngine:
         height: int = 512,
     ) -> dict:
         with self.lock:
+            self._active_scene_id = scene_id
             scene = self.gs_scenes.get(scene_id)
             if scene is None or scene.means3D is None:
                 raise ValueError(f"3DGS scene {scene_id!r} not initialized")
@@ -492,10 +515,13 @@ class Geo3DEngine:
         with self.lock:
             existed = self.gs_scenes.pop(scene_id, None) is not None
             self.vggt_ref_views.pop(scene_id, None)
+            if self._active_scene_id == scene_id:
+                self._active_scene_id = None
         return {"ok": True, "removed": existed}
 
     def gs_save(self, scene_id: str, path: str) -> dict:
         with self.lock:
+            self._active_scene_id = scene_id
             scene = self.gs_scenes.get(scene_id)
             if scene is None:
                 raise ValueError(f"3DGS scene {scene_id!r} not initialized")
@@ -503,6 +529,7 @@ class Geo3DEngine:
 
     def gs_load(self, scene_id: str, path: str) -> dict:
         with self.lock:
+            self._active_scene_id = scene_id
             scene = self.gs_scenes.get(scene_id)
             if scene is None:
                 scene = OnlineGaussianScene(self.device)
@@ -603,6 +630,7 @@ def main() -> int:
 
     def _stop(signum, _frame):
         print(f"[Geo3D] signal {signum}: shutting down", flush=True)
+        engine._stop_event.set()
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _stop)

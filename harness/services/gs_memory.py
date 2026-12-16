@@ -536,8 +536,9 @@ class OnlineGaussianScene:
                     self._append_gaussians(pts_w, cols, log_s, quats)
 
         self.keyframes.extend(new_kfs)
-        if len(self.keyframes) > 16:
-            self.keyframes = [self.keyframes[0], self.keyframes[1]] + self.keyframes[-14:]
+        max_kfs = int(os.environ.get("RUA_GS_MAX_KFS", "48"))
+        if len(self.keyframes) > max_kfs:
+            self.keyframes = [self.keyframes[0], self.keyframes[1]] + self.keyframes[-(max_kfs - 2) :]
 
         self._recent_kfs = new_kfs
         self._recent_steps_left = len(new_kfs) * 4
@@ -613,10 +614,12 @@ class OnlineGaussianScene:
             losses.append(float(loss.item()))
 
         self.total_opt_steps += chunk_steps
+        prev_pending = self.pending_opt_steps
         self.pending_opt_steps = max(0, self.pending_opt_steps - chunk_steps)
 
         densified = 0
-        if self.pending_opt_steps == 0 and self._grad_steps >= 20:
+        just_finished = prev_pending > 0 and self.pending_opt_steps == 0
+        if (just_finished and self._grad_steps >= 20) or self._grad_steps >= 240:
             densified = self._densify_and_prune(self._grad_accum, self._grad_steps)
             self._grad_accum = None
             self._grad_steps = 0
