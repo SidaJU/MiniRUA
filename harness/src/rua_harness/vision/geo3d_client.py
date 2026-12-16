@@ -119,9 +119,7 @@ class Geo3DClient:
             "views": parsed,
         }
 
-    def gs_update(
-        self, scene_id: str, views_payload: list[dict[str, Any]], steps: int = 80, use_gs_depth: bool = True
-    ) -> dict[str, Any]:
+    def _encode_views(self, views_payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
         payload_views = []
         for v in views_payload:
             item = {
@@ -138,11 +136,27 @@ class Geo3DClient:
                 raw_r = np.ascontiguousarray(np.asarray(v["robot"], dtype=np.uint8)).tobytes()
                 item["robot_b64"] = base64.b64encode(zlib.compress(raw_r, level=1)).decode("ascii")
             payload_views.append(item)
+        return payload_views
 
-        resp = self.client.post(
-            f"{self.base_url}/gs_update",
-            json={"scene_id": scene_id, "views": payload_views, "steps": steps, "use_gs_depth": use_gs_depth},
-        )
+    def gs_update(
+        self,
+        scene_id: str,
+        views_payload: list[dict[str, Any]],
+        steps: int | None = None,
+        use_gs_depth: bool = True,
+        async_opt: bool | None = None,
+    ) -> dict[str, Any]:
+        payload_views = self._encode_views(views_payload)
+        req_body: dict[str, Any] = {
+            "scene_id": scene_id,
+            "views": payload_views,
+            "use_gs_depth": use_gs_depth,
+        }
+        if steps is not None:
+            req_body["steps"] = int(steps)
+        if async_opt is not None:
+            req_body["async_opt"] = bool(async_opt)
+        resp = self.client.post(f"{self.base_url}/gs_update", json=req_body)
         resp.raise_for_status()
         data = resp.json()
         if not data.get("ok"):
@@ -202,6 +216,25 @@ class Geo3DClient:
             "num_keyframes": int(data["num_keyframes"]),
             "psnr": float(data["psnr"]),
         }
+
+    def gs_stream(
+        self, scene_id: str, views_payload: list[dict[str, Any]], steps: int | None = None
+    ) -> dict[str, Any]:
+        """Fire-and-forget mid-motion frame push to background 3DGS refinement queue."""
+        req_body: dict[str, Any] = {"scene_id": scene_id, "views": self._encode_views(views_payload)}
+        if steps is not None:
+            req_body["steps"] = int(steps)
+        resp = self.client.post(f"{self.base_url}/gs_stream", json=req_body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def gs_flush(self, scene_id: str, timeout_s: float = 60.0) -> dict[str, Any]:
+        """Wait for background 3DGS optimization to finish for scene_id."""
+        resp = self.client.post(
+            f"{self.base_url}/gs_flush", json={"scene_id": scene_id, "timeout_s": float(timeout_s)}
+        )
+        resp.raise_for_status()
+        return resp.json()
 
     def gs_reset(self, scene_id: str) -> None:
         try:

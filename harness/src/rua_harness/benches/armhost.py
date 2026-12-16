@@ -302,6 +302,8 @@ class ArmHost:
                 self._grip_asked(opening, tcp)
             if self.top_stop_note and not dry_run and not move.reached:
                 move.notes += self._top_stop_notes(p, angles)
+            if not dry_run:
+                self._stream_gs_after_motion()
         elif not dry_run:
             # refused: the cell stops here (unless it catches NotExecuted), so that its next motions
             # do not run from the wrong place
@@ -694,6 +696,29 @@ class ArmHost:
         return R.Waited(steps=int(res["steps"]), step_s=self.step_s, steps_left=self._left(), notes=notes)
 
     # -- pictures ----------------------------------------------------------------------------------
+    def _stream_gs_after_motion(self) -> None:
+        """Non-blocking post-motion frame push so consecutive moves still enrich 3DGS in the background."""
+        if self.depth_source != "gs" or self.geo3d is None:
+            return
+        try:
+            obs = self._call("observe", cams=list(self.cams), robot_mask=True)["obs"]
+            payload = []
+            for cam, image in obs["images"].items():
+                c = obs["cameras"][cam]
+                item = {
+                    "name": cam,
+                    "image": image,
+                    "pose": np.asarray(c["pose"], float),
+                    "focal": float(c["focal"]),
+                }
+                r_mask = obs["robot"].get(cam)
+                if r_mask is not None:
+                    item["robot"] = np.asarray(r_mask, bool)
+                payload.append(item)
+            self.geo3d.gs_stream(self._gs_scene_id, payload)
+        except Exception:
+            pass
+
     def views(self, cams=None) -> dict[str, DepthView]:
         """The cameras at this step (all rendered once per step; ``cams`` is for hosts whose pictures
         are dear)."""

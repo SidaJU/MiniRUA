@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -169,7 +170,83 @@ class Geo3DEngine:
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
             _ = self.model(torch.zeros(1, 2, 3, img_size, img_size, device=self.device))
         self.load_s = round(time.monotonic() - t0, 2)
-        print(f"[Geo3D] VGGT-1B ready in {self.load_s}s on {self.device}", flush=True)
+        self.default_gs_steps = int(os.environ.get("RUA_GS_STEPS", "240"))
+        self.init_gs_steps = int(os.environ.get("RUA_GS_INIT_STEPS", "24"))
+        self.async_gs = os.environ.get("RUA_GS_ASYNC", "1") != "0"
+        self._stream_lock = threading.Lock()
+        self._stream_queue: deque[tuple[str, list[dict], int]] = deque(maxlen=4)
+        self._stop_event = threading.Event()
+        self._bg_thread = threading.Thread(target=self._bg_worker_loop, daemon=True)
+        self._bg_thread.start()
+        print(
+            f"[Geo3D] VGGT-1B ready in {self.load_s}s on {self.device} "
+            f"(gs_steps={self.default_gs_steps}, init_steps={self.init_gs_steps}, async={self.async_gs})",
+            flush=True,
+        )
+
+    def _prepare_gs_inputs(self, views: list[dict], pred: dict) -> list[dict]:
+        gs_inputs = []
+        for v in views:
+            name = v["name"]
+            rgb = _b64_to_rgb(v["image_b64"])
+            H, W = rgb.shape[:2]
+            pr_depth = np.frombuffer(zlib.decompress(base64.b64decode(pred["views"][name]["depth_b64"])), dtype=np.float32).reshape(H, W)
+            pr_normal = np.frombuffer(zlib.decompress(base64.b64decode(pred["views"][name]["normal_b64"])), dtype=np.float32).reshape(H, W, 3)
+            robot_mask = np.zeros((H, W), dtype=bool)
+            if v.get("robot_b64"):
+                raw_r = zlib.decompress(base64.b64decode(v["robot_b64"]))
+                robot_mask = np.frombuffer(raw_r, dtype=np.uint8).reshape(H, W) > 0
+            pose = np.asarray(v["pose"], dtype=np.float64)
+            fx = float(v.get("fx", v["focal"]))
+            fy = float(v.get("fy", v["focal"]))
+            cx = float(v.get("cx", (W - 1) / 2.0))
+            cy = float(v.get("cy", (H - 1) / 2.0))
+            gs_inputs.append({
+                "name": name, "image": rgb, "depth": pr_depth, "normal": pr_normal, "robot": robot_mask,
+                "pose": pose, "fx": fx, "fy": fy, "cx": cx, "cy": cy, "H": H, "W": W,
+            })
+        return gs_inputs
+
+    def _bg_worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            # 1. Process queued mid-motion streamed frames first
+            stream_item = None
+            with self._stream_lock:
+                if self._stream_queue:
+                    stream_item = self._stream_queue.popleft()
+            if stream_item is not None:
+                scene_id, views, steps = stream_item
+                try:
+                    pred = self.predict_depth(views)
+                    gs_inputs = self._prepare_gs_inputs(views, pred)
+                    with self.lock:
+                        scene = self.gs_scenes.get(scene_id)
+                        if scene is None:
+                            scene = OnlineGaussianScene(self.device)
+                            self.gs_scenes[scene_id] = scene
+                        scene.ingest_views(gs_inputs, init_steps=16, target_steps=steps)
+                except Exception as exc:
+                    print(f"[Geo3D] bg stream error ({scene_id}): {exc}", flush=True)
+                continue
+
+            # 2. Otherwise refine any scene with pending optimization steps in short 20-step chunks
+            did_work = False
+            with self.lock:
+                scene_ids = list(self.gs_scenes.keys())
+            for sid in scene_ids:
+                with self.lock:
+                    scene = self.gs_scenes.get(sid)
+                    if scene is not None and scene.pending_opt_steps > 0:
+                        chunk = min(20, scene.pending_opt_steps)
+                        try:
+                            scene.optimize_chunk(chunk)
+                        except Exception as exc:
+                            print(f"[Geo3D] bg opt error ({sid}): {exc}", flush=True)
+                            scene.pending_opt_steps = 0
+                        did_work = True
+                        break
+            if not did_work:
+                time.sleep(0.02)
 
     def predict_depth(self, views: list[dict]) -> dict:
         t0 = time.monotonic()
@@ -266,37 +343,29 @@ class Geo3DEngine:
             "views": results,
         }
 
-    def gs_update(self, scene_id: str, views: list[dict], steps: int = 80, use_gs_depth: bool = True) -> dict:
-        if steps == 80 and os.environ.get("RUA_GS_STEPS"):
-            steps = int(os.environ["RUA_GS_STEPS"])
+    def gs_update(
+        self,
+        scene_id: str,
+        views: list[dict],
+        steps: int | None = None,
+        use_gs_depth: bool = True,
+        async_opt: bool | None = None,
+    ) -> dict:
+        target_steps = self.default_gs_steps if steps is None else int(steps)
+        use_async = self.async_gs if async_opt is None else bool(async_opt)
         pred = self.predict_depth(views)
-        gs_inputs = []
-        for v in views:
-            name = v["name"]
-            rgb = _b64_to_rgb(v["image_b64"])
-            H, W = rgb.shape[:2]
-            pr_depth = np.frombuffer(zlib.decompress(base64.b64decode(pred["views"][name]["depth_b64"])), dtype=np.float32).reshape(H, W)
-            pr_normal = np.frombuffer(zlib.decompress(base64.b64decode(pred["views"][name]["normal_b64"])), dtype=np.float32).reshape(H, W, 3)
-            robot_mask = np.zeros((H, W), dtype=bool)
-            if v.get("robot_b64"):
-                raw_r = zlib.decompress(base64.b64decode(v["robot_b64"]))
-                robot_mask = np.frombuffer(raw_r, dtype=np.uint8).reshape(H, W) > 0
-            pose = np.asarray(v["pose"], dtype=np.float64)
-            fx = float(v.get("fx", v["focal"]))
-            fy = float(v.get("fy", v["focal"]))
-            cx = float(v.get("cx", (W - 1) / 2.0))
-            cy = float(v.get("cy", (H - 1) / 2.0))
-            gs_inputs.append({
-                "name": name, "image": rgb, "depth": pr_depth, "normal": pr_normal, "robot": robot_mask,
-                "pose": pose, "fx": fx, "fy": fy, "cx": cx, "cy": cy, "H": H, "W": W,
-            })
+        gs_inputs = self._prepare_gs_inputs(views, pred)
 
         with self.lock:
             scene = self.gs_scenes.get(scene_id)
             if scene is None:
                 scene = OnlineGaussianScene(self.device)
                 self.gs_scenes[scene_id] = scene
-            stats = scene.update(gs_inputs, steps=steps)
+            if use_async:
+                init_s = min(self.init_gs_steps, target_steps)
+                stats = scene.ingest_views(gs_inputs, init_steps=init_s, target_steps=target_steps)
+            else:
+                stats = scene.update(gs_inputs, steps=target_steps)
 
             if use_gs_depth:
                 for item in gs_inputs:
@@ -314,6 +383,31 @@ class Geo3DEngine:
 
         pred["gs"] = stats
         return pred
+
+    def gs_stream(self, scene_id: str, views: list[dict], steps: int | None = None) -> dict:
+        """Non-blocking fire-and-forget frame ingestion for mid-motion camera streaming."""
+        target_steps = self.default_gs_steps if steps is None else int(steps)
+        with self._stream_lock:
+            self._stream_queue.append((scene_id, views, target_steps))
+            qlen = len(self._stream_queue)
+        return {"ok": True, "queued": True, "queue_len": qlen}
+
+    def gs_flush(self, scene_id: str, timeout_s: float = 60.0) -> dict:
+        """Wait until background optimization and queued stream frames for scene_id complete."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            with self._stream_lock:
+                has_q = any(s == scene_id for s, _, _ in self._stream_queue)
+            with self.lock:
+                scene = self.gs_scenes.get(scene_id)
+                pending = scene.pending_opt_steps if scene is not None else 0
+                num_gs = int(scene.means3D.shape[0]) if (scene is not None and scene.means3D is not None) else 0
+                psnr = round(scene.last_psnr, 2) if scene is not None else 0.0
+                total_steps = scene.total_opt_steps if scene is not None else 0
+            if not has_q and pending == 0:
+                return {"ok": True, "num_gaussians": num_gs, "psnr": psnr, "total_opt_steps": total_steps}
+            time.sleep(0.05)
+        return {"ok": False, "error": "flush timeout"}
 
     def gs_render(
         self,
@@ -415,11 +509,28 @@ def main() -> int:
                     res = engine.predict_depth(body["views"])
                     self.reply(200, res)
                 elif self.path == "/gs_update":
+                    raw_steps = body.get("steps")
+                    raw_async = body.get("async_opt")
                     res = engine.gs_update(
                         body["scene_id"],
                         body["views"],
-                        steps=int(body.get("steps", 80)),
+                        steps=None if raw_steps is None else int(raw_steps),
                         use_gs_depth=bool(body.get("use_gs_depth", True)),
+                        async_opt=None if raw_async is None else bool(raw_async),
+                    )
+                    self.reply(200, res)
+                elif self.path == "/gs_stream":
+                    raw_steps = body.get("steps")
+                    res = engine.gs_stream(
+                        body["scene_id"],
+                        body["views"],
+                        steps=None if raw_steps is None else int(raw_steps),
+                    )
+                    self.reply(200, res)
+                elif self.path == "/gs_flush":
+                    res = engine.gs_flush(
+                        body["scene_id"],
+                        timeout_s=float(body.get("timeout_s", 60.0)),
                     )
                     self.reply(200, res)
                 elif self.path == "/gs_render":

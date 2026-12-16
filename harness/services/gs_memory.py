@@ -138,6 +138,13 @@ class OnlineGaussianScene:
         self.optimizer: torch.optim.Adam | None = None
         self.keyframes: list[dict[str, Any]] = []
         self.last_psnr: float = 0.0
+        self.pending_opt_steps: int = 0
+        self.total_opt_steps: int = 0
+        self._recent_kfs: list[dict[str, Any]] = []
+        self._recent_steps_left: int = 0
+        self._grad_accum: torch.Tensor | None = None
+        self._grad_steps: int = 0
+        self._rng = np.random.default_rng(42)
 
     def _init_optimizer(self) -> None:
         self.optimizer = torch.optim.Adam([
@@ -339,8 +346,9 @@ class OnlineGaussianScene:
         th: int,
         high_err_mask: torch.Tensor,
         gs_depth_t: torch.Tensor,
+        obs_depth_t: torch.Tensor | None = None,
     ) -> int:
-        """Prune old Gaussians that project onto high-residual (moved-object) pixels near the rendered surface."""
+        """Prune old Gaussians only when a new view sees physically BEHIND them (free-space violation)."""
         if self.means3D is None or self.means3D.shape[0] < 100 or int(high_err_mask.sum()) < 25:
             return 0
         with torch.no_grad():
@@ -361,9 +369,15 @@ class OnlineGaussianScene:
                 vi = v[in_bounds]
                 zi = z[in_bounds]
                 is_err = high_err_mask[vi, ui]
-                d_surf = gs_depth_t[vi, ui]
-                near_surface = (d_surf <= 0.05) | (torch.abs(zi - d_surf) < 0.08)
-                stale[in_bounds] = is_err & near_surface
+                if obs_depth_t is not None:
+                    # Free-space violation: ray now hits a surface > 3.5 cm BEHIND this Gaussian
+                    d_obs = obs_depth_t[vi, ui]
+                    free_space = (d_obs > 0.05) & (zi < d_obs - 0.035)
+                    stale[in_bounds] = is_err & free_space
+                else:
+                    d_surf = gs_depth_t[vi, ui]
+                    near_surface = (d_surf <= 0.05) | (torch.abs(zi - d_surf) < 0.08)
+                    stale[in_bounds] = is_err & near_surface
 
             n_pruned = int(stale.sum())
             if n_pruned > 0 and n_pruned < self.means3D.shape[0] - 500:
@@ -419,8 +433,13 @@ class OnlineGaussianScene:
             self._init_optimizer()
             return int(idx.numel())
 
-    def update(self, views_data: list[dict[str, Any]], steps: int = 80) -> dict[str, Any]:
-        """Incrementally add observations, prune stale splats, optimize with L1+SSIM+Depth+Flatten, and densify."""
+    def ingest_views(
+        self,
+        views_data: list[dict[str, Any]],
+        init_steps: int = 24,
+        target_steps: int = 240,
+    ) -> dict[str, Any]:
+        """Fast foreground ingest: add keyframes/points, prune stale splats, run brief init burst, queue rest."""
         t0 = time.monotonic()
         bg = torch.zeros(3, device=self.device)
         pruned_total = 0
@@ -487,7 +506,8 @@ class OnlineGaussianScene:
                     high_err = (err > 0.18) & mask_t
                     if int(high_err.sum()) >= 25:
                         pruned_total += self._prune_stale_gaussians(
-                            pose, kf["fx_t"], kf["fy_t"], kf["cx_t"], kf["cy_t"], tw, th, high_err, gs_d_t
+                            pose, kf["fx_t"], kf["fy_t"], kf["cx_t"], kf["cy_t"], tw, th,
+                            high_err, gs_d_t, obs_depth_t=depth_t,
                         )
 
                     need_up_mask = ((gs_d_t <= 0.05) | (err > 0.18)) & mask_t
@@ -506,14 +526,43 @@ class OnlineGaussianScene:
         if len(self.keyframes) > 16:
             self.keyframes = [self.keyframes[0], self.keyframes[1]] + self.keyframes[-14:]
 
-        rng = np.random.default_rng(len(self.keyframes))
+        self._recent_kfs = new_kfs
+        self._recent_steps_left = len(new_kfs) * 4
+        self._grad_accum = torch.zeros(self.means3D.shape[0], device=self.device)
+        self._grad_steps = 0
+        self.pending_opt_steps = max(self.pending_opt_steps, int(target_steps))
+
+        chunk_res = {"loss": 0.0, "densified": 0}
+        if init_steps > 0:
+            chunk_res = self.optimize_chunk(min(init_steps, self.pending_opt_steps))
+
+        return {
+            "num_gaussians": int(self.means3D.shape[0]) if self.means3D is not None else 0,
+            "num_keyframes": len(self.keyframes),
+            "psnr": round(self.last_psnr, 2),
+            "loss": chunk_res["loss"],
+            "pruned": pruned_total,
+            "densified": chunk_res["densified"],
+            "pending_steps": int(self.pending_opt_steps),
+            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    def optimize_chunk(self, chunk_steps: int = 20) -> dict[str, Any]:
+        """Run a short optimization chunk (safe for background worker between foreground renders)."""
+        if self.means3D is None or not self.keyframes or chunk_steps <= 0:
+            return {"loss": 0.0, "densified": 0, "steps_run": 0}
+        bg = torch.zeros(3, device=self.device)
+        if self._grad_accum is None or self._grad_accum.shape[0] != self.means3D.shape[0]:
+            self._grad_accum = torch.zeros(self.means3D.shape[0], device=self.device)
+            self._grad_steps = 0
+
         losses = []
-        grad_accum = torch.zeros(self.means3D.shape[0], device=self.device)
-        for s in range(steps):
-            if s < len(new_kfs) * 4:
-                kf = new_kfs[s % len(new_kfs)]
+        for _ in range(chunk_steps):
+            if self._recent_steps_left > 0 and self._recent_kfs:
+                kf = self._recent_kfs[(self._recent_steps_left - 1) % len(self._recent_kfs)]
+                self._recent_steps_left -= 1
             else:
-                kf = self.keyframes[int(rng.integers(0, len(self.keyframes)))]
+                kf = self.keyframes[int(self._rng.integers(0, len(self.keyframes)))]
             self.optimizer.zero_grad(set_to_none=True)
             rend, means2D = self._rasterize(
                 kf["pose"], kf["fx_t"], kf["fy_t"], kf["cx_t"], kf["cy_t"], kf["tw"], kf["th"],
@@ -523,7 +572,6 @@ class OnlineGaussianScene:
             l1 = ((rend - kf["rgb_t"]).abs() * m).sum() / (m.sum() * 3.0 + 1e-6)
             ssim_val = _masked_ssim(rend, kf["rgb_t"], m)
 
-            # Differentiable depth supervision + surfel flatten regularization
             xyz_t = self._rasterize(
                 kf["pose"], kf["fx_t"], kf["fy_t"], kf["cx_t"], kf["cy_t"], kf["tw"], kf["th"],
                 self.means3D, bg,
@@ -546,14 +594,22 @@ class OnlineGaussianScene:
             loss = 0.8 * l1 + 0.2 * (1.0 - ssim_val) + 0.15 * l1_depth + 0.05 * flatten_reg
             loss.backward()
             if means2D.grad is not None:
-                grad_accum += means2D.grad.detach().norm(dim=-1)
+                self._grad_accum += means2D.grad.detach().norm(dim=-1)
+                self._grad_steps += 1
             self.optimizer.step()
             losses.append(float(loss.item()))
 
-        densified = self._densify_and_prune(grad_accum, steps)
+        self.total_opt_steps += chunk_steps
+        self.pending_opt_steps = max(0, self.pending_opt_steps - chunk_steps)
+
+        densified = 0
+        if self.pending_opt_steps == 0 and self._grad_steps >= 20:
+            densified = self._densify_and_prune(self._grad_accum, self._grad_steps)
+            self._grad_accum = None
+            self._grad_steps = 0
 
         with torch.no_grad():
-            kf0 = new_kfs[0]
+            kf0 = self._recent_kfs[0] if self._recent_kfs else self.keyframes[-1]
             rend0 = self._rasterize(
                 kf0["pose"], kf0["fx_t"], kf0["fy_t"], kf0["cx_t"], kf0["cy_t"], kf0["tw"], kf0["th"],
                 torch.sigmoid(self.rgb_logits), bg,
@@ -562,14 +618,15 @@ class OnlineGaussianScene:
             self.last_psnr = float(-10.0 * math.log10(max(float(mse.item()), 1e-8)))
 
         return {
-            "num_gaussians": int(self.means3D.shape[0]) if self.means3D is not None else 0,
-            "num_keyframes": len(self.keyframes),
-            "psnr": round(self.last_psnr, 2),
             "loss": round(float(np.mean(losses)) if losses else 0.0, 4),
-            "pruned": pruned_total,
             "densified": densified,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 1),
+            "steps_run": chunk_steps,
+            "psnr": round(self.last_psnr, 2),
         }
+
+    def update(self, views_data: list[dict[str, Any]], steps: int = 240) -> dict[str, Any]:
+        """Synchronous update: ingest views and run all `steps` immediately."""
+        return self.ingest_views(views_data, init_steps=steps, target_steps=steps)
 
     def save_snapshot(self, path: str | Path) -> dict[str, Any]:
         """Save current Gaussian splats to a .pt checkpoint file."""
