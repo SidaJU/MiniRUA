@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any
@@ -122,14 +123,25 @@ class OnlineGaussianScene:
     def __init__(
         self,
         device: torch.device,
-        max_gaussians: int = 120000,
-        train_w: int = 640,
-        train_h: int = 360,
+        max_gaussians: int | None = None,
+        train_w: int | None = None,
+        train_h: int | None = None,
+        high_resolution: bool | None = None,
     ):
         self.device = device
-        self.max_gaussians = max_gaussians
-        self.train_w = train_w
-        self.train_h = train_h
+        self.high_resolution = (
+            os.environ.get("RUA_GS_HIGH_RES", "0") == "1"
+            if high_resolution is None
+            else bool(high_resolution)
+        )
+        self.max_gaussians = (
+            int(os.environ.get("RUA_GS_MAX_GAUSSIANS", "300000"))
+            if max_gaussians is None
+            else int(max_gaussians)
+        )
+        default_w, default_h = (1280, 720) if self.high_resolution else (640, 360)
+        self.train_w = default_w if train_w is None else int(train_w)
+        self.train_h = default_h if train_h is None else int(train_h)
         self.means3D: torch.Tensor | None = None
         self.rgb_logits: torch.Tensor | None = None
         self.log_scales: torch.Tensor | None = None
@@ -385,7 +397,7 @@ class OnlineGaussianScene:
                 return n_pruned
         return 0
 
-    def _densify_and_prune(self, grad_accum: torch.Tensor, grad_steps: int, max_add: int = 8000) -> int:
+    def _densify_and_prune(self, grad_accum: torch.Tensor, grad_steps: int, max_add: int = 12000) -> int:
         """Split/clone high-gradient Gaussians and remove near-transparent floaters."""
         if self.means3D is None or grad_steps <= 0:
             return 0
@@ -469,7 +481,8 @@ class OnlineGaussianScene:
                 torch.from_numpy(robot.astype(np.float32)).unsqueeze(0).unsqueeze(0),
                 size=(th, tw), mode="nearest",
             ).to(self.device)
-            robot_dilated_t = F.max_pool2d(robot_t, kernel_size=11, stride=1, padding=5)[0, 0] > 0.5
+            dil_k = 21 if tw >= 1000 else 11
+            robot_dilated_t = F.max_pool2d(robot_t, kernel_size=dil_k, stride=1, padding=dil_k // 2)[0, 0] > 0.5
             mask_t = ~robot_dilated_t
 
             valid_hw = F.interpolate(
