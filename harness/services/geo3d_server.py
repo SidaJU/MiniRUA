@@ -173,6 +173,9 @@ class Geo3DEngine:
         self.default_gs_steps = int(os.environ.get("RUA_GS_STEPS", "240"))
         self.init_gs_steps = int(os.environ.get("RUA_GS_INIT_STEPS", "24"))
         self.async_gs = os.environ.get("RUA_GS_ASYNC", "1") != "0"
+        self.multiview_vggt = os.environ.get("RUA_VGGT_MULTIVIEW", "1") == "1"
+        self.max_vggt_refs = int(os.environ.get("RUA_VGGT_MAX_REFS", "4"))
+        self.vggt_ref_views: dict[str, list[dict]] = {}
         self._stream_lock = threading.Lock()
         self._stream_queue: deque[tuple[str, list[dict], int]] = deque(maxlen=4)
         self._stop_event = threading.Event()
@@ -180,9 +183,45 @@ class Geo3DEngine:
         self._bg_thread.start()
         print(
             f"[Geo3D] VGGT-1B ready in {self.load_s}s on {self.device} "
-            f"(gs_steps={self.default_gs_steps}, init_steps={self.init_gs_steps}, async={self.async_gs})",
+            f"(gs_steps={self.default_gs_steps}, init_steps={self.init_gs_steps}, "
+            f"async={self.async_gs}, multiview_vggt={self.multiview_vggt})",
             flush=True,
         )
+
+    def _predict_depth_for_scene(self, scene_id: str, views: list[dict], multiview: bool | None = None) -> dict:
+        use_mv = self.multiview_vggt if multiview is None else bool(multiview)
+        if not use_mv:
+            return self.predict_depth(views)
+
+        with self.lock:
+            refs = list(self.vggt_ref_views.get(scene_id, []))
+
+        joint_views = []
+        for idx, rv in enumerate(refs):
+            rv_copy = dict(rv)
+            rv_copy["name"] = f"__ref_{idx}"
+            joint_views.append(rv_copy)
+        joint_views.extend(views)
+
+        pred = self.predict_depth(joint_views)
+        # Strip internal ref keys before returning to caller
+        pred["views"] = {k: v for k, v in pred["views"].items() if not k.startswith("__ref_")}
+
+        # Update diverse reference buffer (keep initial agentview + diverse wrist poses > 5 cm apart)
+        with self.lock:
+            cur_refs = self.vggt_ref_views.setdefault(scene_id, [])
+            for v in views:
+                pos = np.asarray(v["pose"], dtype=np.float64)[:3, 3]
+                if not cur_refs:
+                    cur_refs.append(dict(v))
+                else:
+                    dists = [float(np.linalg.norm(pos - np.asarray(r["pose"], dtype=np.float64)[:3, 3])) for r in cur_refs]
+                    if min(dists) > 0.05:
+                        cur_refs.append(dict(v))
+                        if len(cur_refs) > self.max_vggt_refs:
+                            # Keep first anchor view + most recent diverse views
+                            cur_refs[:] = [cur_refs[0]] + cur_refs[-(self.max_vggt_refs - 1) :]
+        return pred
 
     def _prepare_gs_inputs(self, views: list[dict], pred: dict) -> list[dict]:
         gs_inputs = []
@@ -217,7 +256,7 @@ class Geo3DEngine:
             if stream_item is not None:
                 scene_id, views, steps = stream_item
                 try:
-                    pred = self.predict_depth(views)
+                    pred = self._predict_depth_for_scene(scene_id, views)
                     gs_inputs = self._prepare_gs_inputs(views, pred)
                     with self.lock:
                         scene = self.gs_scenes.get(scene_id)
@@ -350,10 +389,11 @@ class Geo3DEngine:
         steps: int | None = None,
         use_gs_depth: bool = True,
         async_opt: bool | None = None,
+        multiview: bool | None = None,
     ) -> dict:
         target_steps = self.default_gs_steps if steps is None else int(steps)
         use_async = self.async_gs if async_opt is None else bool(async_opt)
-        pred = self.predict_depth(views)
+        pred = self._predict_depth_for_scene(scene_id, views, multiview=multiview)
         gs_inputs = self._prepare_gs_inputs(views, pred)
 
         with self.lock:
@@ -451,6 +491,7 @@ class Geo3DEngine:
     def gs_reset(self, scene_id: str) -> dict:
         with self.lock:
             existed = self.gs_scenes.pop(scene_id, None) is not None
+            self.vggt_ref_views.pop(scene_id, None)
         return {"ok": True, "removed": existed}
 
     def gs_save(self, scene_id: str, path: str) -> dict:
