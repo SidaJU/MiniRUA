@@ -57,6 +57,9 @@ class KeyframeRecord:
     image: np.ndarray  # (H, W, 3) uint8
     turn: int
     step: int
+    depth_small: np.ndarray | None = None  # (h_s, w_s) float16 for fast BEV projection
+    rgb_small: np.ndarray | None = None    # (h_s, w_s, 3) uint8
+    robot_small: np.ndarray | None = None  # (h_s, w_s) bool
 
 
 @dataclass
@@ -94,10 +97,21 @@ class SceneMemory:
         focal: float,
         image: np.ndarray,
         step: int,
+        depth: np.ndarray | None = None,
+        robot_mask: np.ndarray | None = None,
         min_pos_dist: float = 0.04,
     ) -> int:
         pose_arr = np.asarray(pose, dtype=np.float32)
         pos = pose_arr[:3, 3]
+        # Downsample depth/rgb for fast <15ms CPU orthographic BEV fusion (~30 KB per keyframe)
+        depth_s, rgb_s, robot_s = None, None, None
+        if depth is not None and depth.size > 0:
+            H, W = depth.shape[:2]
+            stride = max(1, min(H, W) // 90)
+            depth_s = depth[::stride, ::stride].astype(np.float16)
+            rgb_s = image[::stride, ::stride].copy()
+            if robot_mask is not None:
+                robot_s = np.asarray(robot_mask[::stride, ::stride], dtype=bool)
         # Deduplicate close poses of the same camera (replace latest if static agentview)
         for kf in reversed(self.keyframes):
             if kf.cam == cam and _dist3(pos, kf.pose[:3, 3]) < min_pos_dist:
@@ -105,6 +119,10 @@ class SceneMemory:
                 kf.pose = pose_arr.copy()
                 kf.turn = self.current_turn
                 kf.step = int(step)
+                if depth_s is not None:
+                    kf.depth_small = depth_s
+                    kf.rgb_small = rgb_s
+                    kf.robot_small = robot_s
                 return kf.kf_id
 
         kf_id = self._next_kf_id
@@ -118,6 +136,9 @@ class SceneMemory:
                 image=image.copy(),
                 turn=self.current_turn,
                 step=int(step),
+                depth_small=depth_s,
+                rgb_small=rgb_s,
+                robot_small=robot_s,
             )
         )
         if len(self.keyframes) > self.max_keyframes:
@@ -398,3 +419,152 @@ class SceneMemory:
     def format_dual_note(self) -> str | None:
         parts = [p for p in (self.format_spatial_note(), self.format_episodic_note()) if p]
         return "\n\n".join(parts) if parts else None
+
+    # ------------------------------------------------------------------
+    # 5. Visual Memory Rendering: Annotated Keyframe + Top-Down BEV (Set-of-Mark)
+    # ------------------------------------------------------------------
+    def annotate_keyframe(self, kf: KeyframeRecord) -> tuple[np.ndarray, list[str]]:
+        """Project tracked 3D objects onto a real historical keyframe with Set-of-Mark badges."""
+        from PIL import Image, ImageDraw
+
+        im = Image.fromarray(kf.image.copy())
+        draw = ImageDraw.Draw(im)
+        H, W = kf.image.shape[:2]
+        fx = fy = float(kf.focal)
+        cx, cy = (W - 1) / 2.0, (H - 1) / 2.0
+        w2c = _gl_pose_to_cv_w2c(kf.pose)
+
+        status_colors = {
+            "visible": (46, 204, 113),
+            "moved": (52, 199, 235),
+            "occluded": (241, 196, 15),
+            "held": (214, 93, 177),
+            "gone": (231, 76, 60),
+        }
+        legend: list[str] = []
+        for idx, rec in enumerate(self.objects.values(), start=1):
+            p_h = np.array([rec.xyz[0], rec.xyz[1], rec.xyz[2], 1.0], dtype=np.float64)
+            pc = w2c @ p_h
+            z = float(pc[2])
+            if z <= 0.05:
+                continue
+            u = int(round(fx * pc[0] / z + cx))
+            v = int(round(fy * pc[1] / z + cy))
+            if not (8 <= u < W - 8 and 8 <= v < H - 8):
+                continue
+            col = status_colors.get(rec.status, (255, 255, 255))
+            r = 12
+            draw.ellipse([u - r, v - r, u + r, v + r], fill=col, outline=(10, 10, 10), width=2)
+            draw.text((u - 4, v - 6), str(idx), fill=(10, 10, 10))
+            tag = f"[{idx}] {rec.obj_id} ({rec.status})"
+            draw.rectangle([u + 14, v - 9, u + 18 + 6 * len(tag), v + 9], fill=(15, 18, 26))
+            draw.text((u + 16, v - 6), tag, fill=(240, 248, 255))
+            legend.append(f"[{idx}] {rec.obj_id} at ({rec.xyz[0]:.3f}, {rec.xyz[1]:.3f}, {rec.xyz[2]:.3f}) [{rec.status}]")
+        return np.asarray(im, dtype=np.uint8), legend
+
+    def render_bev(
+        self,
+        *,
+        x_range: tuple[float, float] = (0.15, 0.90),
+        y_range: tuple[float, float] = (-0.45, 0.45),
+        size: int = 512,
+        annotate: bool = True,
+    ) -> tuple[np.ndarray, list[str]]:
+        """Fuse multi-view keyframe point clouds into an orthographic Top-Down BEV map + Set-of-Mark IDs."""
+        from PIL import Image, ImageDraw
+
+        x0, x1 = x_range
+        y0, y1 = y_range
+        canvas = np.full((size, size, 3), 18, dtype=np.uint8)
+        z_buf = np.full((size, size), -1e9, dtype=np.float32)
+
+        for kf in self.keyframes:
+            if kf.depth_small is None or kf.rgb_small is None:
+                continue
+            d = kf.depth_small.astype(np.float32)
+            rgb = kf.rgb_small
+            hs, ws = d.shape[:2]
+            H, W = kf.image.shape[:2]
+            sx, sy = ws / float(W), hs / float(H)
+            fx, fy = float(kf.focal) * sx, float(kf.focal) * sy
+            cx, cy = (ws - 1) / 2.0, (hs - 1) / 2.0
+
+            valid = np.isfinite(d) & (d > 0.05) & (d < 2.2)
+            if kf.robot_small is not None:
+                valid &= ~kf.robot_small
+            if not np.any(valid):
+                continue
+
+            vv, uu = np.where(valid)
+            zv = d[vv, uu]
+            # OpenGL camera coordinates: x right, y up, -z forward
+            xc = (uu.astype(np.float32) - cx) / fx * zv
+            yc = -(vv.astype(np.float32) - cy) / fy * zv
+            zc = -zv
+            pts_c = np.stack([xc, yc, zc], axis=-1)
+            R = kf.pose[:3, :3].astype(np.float32)
+            t = kf.pose[:3, 3].astype(np.float32)
+            pts_w = pts_c @ R.T + t[None, :]
+
+            in_box = (
+                (pts_w[:, 0] >= x0) & (pts_w[:, 0] < x1)
+                & (pts_w[:, 1] >= y0) & (pts_w[:, 1] < y1)
+                & (pts_w[:, 2] >= -0.05) & (pts_w[:, 2] <= 0.45)
+            )
+            if not np.any(in_box):
+                continue
+            pw = pts_w[in_box]
+            cols = rgb[vv[in_box], uu[in_box]]
+            # Map world (x forward -> row top-to-bottom reversed so +x is up; y left-to-right -> col)
+            gx = ((x1 - pw[:, 0]) / (x1 - x0) * (size - 1)).astype(np.int32)
+            gy = ((y1 - pw[:, 1]) / (y1 - y0) * (size - 1)).astype(np.int32)
+            # Painter's algorithm sorted by ascending z so top-most surface wins
+            order = np.argsort(pw[:, 2])
+            gx, gy, pz, cols = gx[order], gy[order], pw[order, 2], cols[order]
+            # Splat 3x3 pixel footprint to fill sparse gaps cleanly
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    rx = np.clip(gx + dx, 0, size - 1)
+                    ry = np.clip(gy + dy, 0, size - 1)
+                    better = pz > z_buf[rx, ry]
+                    z_buf[rx[better], ry[better]] = pz[better]
+                    canvas[rx[better], ry[better]] = cols[better]
+
+        im = Image.fromarray(canvas)
+        draw = ImageDraw.Draw(im)
+        # Subtle metric grid every 0.15 m
+        for xv in np.arange(0.20, 0.90, 0.15):
+            r_px = int((x1 - xv) / (x1 - x0) * (size - 1))
+            draw.line([(0, r_px), (size, r_px)], fill=(45, 50, 62), width=1)
+            draw.text((4, max(2, r_px - 11)), f"x={xv:.2f}", fill=(140, 155, 175))
+        for yv in np.arange(-0.30, 0.45, 0.15):
+            c_px = int((y1 - yv) / (y1 - y0) * (size - 1))
+            draw.line([(c_px, 0), (c_px, size)], fill=(45, 50, 62), width=1)
+            draw.text((min(size - 48, c_px + 3), size - 14), f"y={yv:+.2f}", fill=(140, 155, 175))
+
+        legend: list[str] = []
+        if annotate:
+            status_colors = {
+                "visible": (46, 204, 113),
+                "moved": (52, 199, 235),
+                "occluded": (241, 196, 15),
+                "held": (214, 93, 177),
+                "gone": (231, 76, 60),
+            }
+            for idx, rec in enumerate(self.objects.values(), start=1):
+                ox, oy, oz = rec.xyz
+                if not (x0 <= ox <= x1 and y0 <= oy <= y1):
+                    continue
+                r_px = int((x1 - ox) / (x1 - x0) * (size - 1))
+                c_px = int((y1 - oy) / (y1 - y0) * (size - 1))
+                col = status_colors.get(rec.status, (255, 255, 255))
+                rad = 11
+                draw.ellipse([c_px - rad, r_px - rad, c_px + rad, r_px + rad], fill=col, outline=(10, 10, 10), width=2)
+                draw.text((c_px - 3, r_px - 5), str(idx), fill=(10, 10, 10))
+                tag = f"[{idx}] {rec.obj_id}"
+                tx = min(size - 6 * len(tag) - 6, c_px + 13)
+                ty = max(4, r_px - 8)
+                draw.rectangle([tx - 2, ty - 1, tx + 6 * len(tag) + 2, ty + 11], fill=(15, 18, 26))
+                draw.text((tx, ty), tag, fill=(240, 248, 255))
+                legend.append(f"[{idx}] {rec.obj_id} at ({ox:.3f}, {oy:.3f}, {oz:.3f}) [{rec.status}]")
+        return np.asarray(im, dtype=np.uint8), legend

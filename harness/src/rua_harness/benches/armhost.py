@@ -31,7 +31,8 @@ from .session import SimError, SimRefused
 
 #: what every arm benchmark's robot answers (method ``_<name>``)
 ARM_CALLS = ("goto", "arc", "gripper", "home", "wait", "find", "measure", "to_world", "to_pixel", "task", "state",
-             "image", "depth", "look", "camera", "things", "surface", "gs_look", "gs_stats", "look_memory", "recall")
+             "image", "depth", "look", "camera", "things", "surface", "gs_look", "gs_stats",
+             "look_memory", "bev_memory", "recall")
 #: the fingers stop closing farther apart than this when they hold something (m)
 HOLD_MIN_M = 0.004
 #: in a light hold (``light_hold``), a gap within this much (m) of the one the fingers are set at: they hold nothing
@@ -775,7 +776,10 @@ class ArmHost:
                 views[cam] = DepthView(cam, image, depth_arr, camera, np.asarray(robot, bool),
                                        step=int(obs["step"]))
                 try:
-                    self.scene_memory.add_keyframe(cam, camera.pose, camera.fx, image, int(obs["step"]))
+                    self.scene_memory.add_keyframe(
+                        cam, camera.pose, camera.fx, image, int(obs["step"]),
+                        depth=depth_arr, robot_mask=np.asarray(robot, bool),
+                    )
                     self.scene_memory.update_visibility_from_depth(
                         camera.pose, camera.fx, camera.fy, camera.cx, camera.cy,
                         depth_arr, np.asarray(robot, bool), int(obs["step"]),
@@ -855,16 +859,31 @@ class ArmHost:
             parts.append("Episodic Action Memory:\n- " + "\n- ".join(ep))
         return "\n\n".join(parts) if parts else "(Scene memory is empty; measure objects first.)"
 
-    def _look_memory(self, pos, look_at=None, *, note=None):
-        """Retrieve the real historical keyframe closest to (pos, look_at) with zero rendering artifacts."""
+    def _look_memory(self, pos, look_at=None, *, annotate=True, note=None):
+        """Retrieve the real historical keyframe closest to (pos, look_at) with optional Set-of-Mark annotations."""
         kf = self.scene_memory.retrieve_keyframe(pos, look_at)
         if kf is None:
             raise Refused("look_memory: no historical keyframes recorded yet")
+        if annotate and self.scene_memory.objects:
+            img, legend = self.scene_memory.annotate_keyframe(kf)
+        else:
+            img, legend = kf.image, []
         caption = f"memory keyframe #{kf.kf_id} ({kf.cam}, turn {kf.turn}, step {kf.step})"
         if note:
             caption += f" | {note}"
-        self.attach("memory_kf", kf.image, caption)
-        return {"kf_id": kf.kf_id, "cam": kf.cam, "turn": kf.turn, "step": kf.step}
+        self.attach("memory_kf", img, caption)
+        return {"kf_id": kf.kf_id, "cam": kf.cam, "turn": kf.turn, "step": kf.step, "objects": legend}
+
+    def _bev_memory(self, *, annotate=True, note=None):
+        """Render an orthographic Top-Down Bird's-Eye View map fused from prior frames with Set-of-Mark object IDs."""
+        if not self.scene_memory.keyframes:
+            self.views()
+        img, legend = self.scene_memory.render_bev(annotate=annotate)
+        caption = f"top-down BEV memory ({len(self.scene_memory.keyframes)} keyframes, {len(legend)} objects)"
+        if note:
+            caption += f" | {note}"
+        self.attach("memory_bev", img, caption)
+        return {"num_keyframes": len(self.scene_memory.keyframes), "objects": legend}
 
     def memory_note(self, mode: str = "dual", turn: int = 0) -> str | None:
         self.scene_memory.set_turn(turn)

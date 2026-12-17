@@ -124,8 +124,16 @@ class Robot:
         return self._call("gs_look", (pos, look_at), dict(focal=focal, note=note))
 
     def recall(self, name=None):
-        """Scene memory: where each object (or the ones whose name contains `name`) is now, in the arm frame."""
+        """Query persistent 3D Spatial + Episodic Memory (object 3D positions, status, completed actions)."""
         return self._call("recall", (), dict(name=name))
+
+    def look_memory(self, pos, look_at=None, *, annotate=True, note=None):
+        """Retrieve the real historical keyframe closest to (pos, look_at) with optional Set-of-Mark object tags."""
+        return self._call("look_memory", (pos, look_at), dict(annotate=annotate, note=note))
+
+    def bev_memory(self, *, annotate=True, note=None):
+        """Render an orthographic Top-Down Bird's-Eye View map from prior frames with Set-of-Mark object IDs."""
+        return self._call("bev_memory", (), dict(annotate=annotate, note=note))
 
     def gs_stats(self):
         """Return current online 3DGS scene stats (num_gaussians, num_keyframes, psnr)."""
