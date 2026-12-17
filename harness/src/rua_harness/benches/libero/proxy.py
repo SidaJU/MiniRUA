@@ -164,4 +164,4 @@ class Robot:
 
     def __repr__(self) -> str:
         return ("robot: goto, arc, gripper, home, wait | find, measure, surface, to_world, to_pixel | "
-                "task, state, image, depth, look, gs_look, gs_stats, camera, things")
+                "task, state, image, depth, look, recall, look_memory, bev_memory, camera, things")
