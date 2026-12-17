@@ -111,7 +111,15 @@ class Settings:
     #: a file of cells to run instead of asking the model (see runtime/script.py); {task}, {seed} and
     #: {layout} in the path are filled in per episode
     script: str = ""
-
+    #: long-horizon memory experiments: keep only the last N turns of the conversation after the task card
+    #: (0: all, the default), and whether the card's start pictures stay when turns are cut
+    history_turns: int = 0
+    keep_start_pictures: bool = True
+    #: send the session's scene memory (Session.memory_note: LIBERO's is ground truth, an oracle upper
+    #: bound) as a last user message with every request
+    oracle_memory: bool = False
+    #: memory injection mode: "none" | "spatial" | "episodic" | "dual" | "oracle" | "oracle_dual"
+    memory_mode: str = "none"
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> "Settings":
         """deploy.yml values, overridden by RUA_HARNESS_<NAME> environment variables."""
@@ -246,9 +254,24 @@ class Episode:
             if dropped:
                 self.rec.event({"kind": "pictures_dropped", "numbers": dropped, "total": self.conv.dropped,
                                 "thinking_cleared": self.conv.thinking_cleared})
+            extra = None
+            mem_mode = (s.memory_mode or "none").strip().lower()
+            if mem_mode == "none" and s.oracle_memory:
+                mem_mode = "oracle"
+            # Always keep host's scene_memory turn counter synced
+            host_obj = getattr(self.session, "host", None)
+            if host_obj is not None and hasattr(host_obj, "scene_memory"):
+                host_obj.scene_memory.set_turn(self.turns + 1)
+            if mem_mode != "none":
+                try:
+                    extra = self.session.memory_note(mode=mem_mode, turn=self.turns + 1)
+                except Exception as exc:  # noqa: BLE001 - the memory is an aid, not worth the episode
+                    self.rec.event({"kind": "memory_failed", "error": str(exc)})
+                if extra:
+                    self.rec.event({"kind": "memory", "mode": mem_mode, "turn": self.turns + 1, "text": extra})
             try:
-                reply = self.gateway.ask(self.conv.wire(), self.tools, deadline=self.deadline,
-                                         stop=lambda: self.session.over)
+                reply = self.gateway.ask(self.conv.wire(s.history_turns, s.keep_start_pictures, extra), self.tools,
+                                         deadline=self.deadline, stop=lambda: self.session.over)
             except GatewayError as exc:
                 self.end = {"time": "time_limit", "stopped": "episode_over"}.get(exc.kind, "gateway_error")
                 if exc.kind in ("refused", "failing"):

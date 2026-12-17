@@ -120,6 +120,16 @@ class Session:
         if host is not None and hasattr(host, "pictures_shown"):
             host.pictures_shown()
 
+    def memory_note(self, mode: str = "oracle", turn: int = 0) -> str | None:
+        """Scene-memory text appended to the conversation each turn; None: none."""
+        host = getattr(self, "host", None)
+        if host is not None and hasattr(host, "memory_note"):
+            try:
+                return host.memory_note(mode=mode, turn=turn)
+            except TypeError:
+                return host.memory_note()
+        return None
+
     def over_text(self) -> str:
         """One sentence for the model: why the episode is over."""
         raise NotImplementedError

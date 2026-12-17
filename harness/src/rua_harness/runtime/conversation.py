@@ -144,15 +144,50 @@ class Conversation:
         return {"type": "text", "text": f"[picture {pic.number} removed to keep the conversation small; "
                                         "call look() again for a current one]"}
 
-    def wire(self) -> list[dict[str, Any]]:
-        """The messages as the gateway takes them (without our bookkeeping keys)."""
+    def windowed(self, history_turns: int = 0, keep_start_pictures: bool = True) -> list[dict[str, Any]]:
+        """The messages with only the last ``history_turns`` turns after the task card (0: all).
+
+        A turn starts at an assistant message and runs to the next one (its tool results, the
+        pictures that followed, nudges), so tool calls always keep their results.  The system prompt
+        and the task card stay; the card's start pictures stay only with ``keep_start_pictures``.
+        Used by the long-horizon memory experiments (history truncation)."""
+        if history_turns <= 0 or len(self.messages) < 2:
+            return self.messages
+        head = self.messages[:2]
+        rest = self.messages[2:]
+        starts = [i for i, m in enumerate(rest) if m.get("role") == "assistant"]
+        dropped_turns = max(0, len(starts) - history_turns)
+        if dropped_turns == 0 and keep_start_pictures:
+            return self.messages
+        kept = rest[starts[dropped_turns]:] if dropped_turns else rest
+        card = dict(head[1])
+        content = card.get("content")
+        note = (f"\n[{dropped_turns} earlier turns of this episode were removed from the conversation to keep it "
+                "short; the Python session and its variables are unchanged.]") if dropped_turns else ""
+        if isinstance(content, list):
+            parts = [p for p in content if keep_start_pictures or p.get("type") != "image_url"]
+            if not keep_start_pictures:
+                parts = [p for p in parts if not (p.get("type") == "text" and str(p.get("text", "")).startswith("[picture "))]
+            if note:
+                parts = parts + [{"type": "text", "text": note}]
+            card["content"] = parts
+        else:
+            card["content"] = (content or "") + note
+        return [head[0], card] + kept
+
+    def wire(self, history_turns: int = 0, keep_start_pictures: bool = True,
+             extra: str | None = None) -> list[dict[str, Any]]:
+        """The messages as the gateway takes them (without our bookkeeping keys); ``extra``: a last user
+        message sent this once (not kept), e.g. the scene memory."""
         out = []
-        for message in self.messages:
+        for message in self.windowed(history_turns, keep_start_pictures):
             content = message.get("content")
             if isinstance(content, list):
                 message = dict(message)
                 message["content"] = [{k: v for k, v in p.items() if not k.startswith("_")} for p in content]
             out.append(message)
+        if extra:
+            out.append({"role": "user", "content": extra})
         return out
 
     def for_record(self) -> list[dict[str, Any]]:

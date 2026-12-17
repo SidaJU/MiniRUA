@@ -123,6 +123,10 @@ class Robot:
         """Render a virtual camera view from the online 3DGS scene memory without moving the robot."""
         return self._call("gs_look", (pos, look_at), dict(focal=focal, note=note))
 
+    def recall(self, name=None):
+        """Scene memory: where each object (or the ones whose name contains `name`) is now, in the arm frame."""
+        return self._call("recall", (), dict(name=name))
+
     def gs_stats(self):
         """Return current online 3DGS scene stats (num_gaussians, num_keyframes, psnr)."""
         return self._call("gs_stats", (), {})

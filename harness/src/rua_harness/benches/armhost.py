@@ -24,13 +24,14 @@ from ..robot import results as RR
 from ..vision import overlay
 from ..vision.cameras import Camera
 from ..vision.rgbd import DepthView, spot
+from ..vision.scene_memory import SceneMemory
 from . import results as R
 from .pose import angles_of, nearest, rotation_of, shown_angles, shown_near, turn_deg
 from .session import SimError, SimRefused
 
 #: what every arm benchmark's robot answers (method ``_<name>``)
 ARM_CALLS = ("goto", "arc", "gripper", "home", "wait", "find", "measure", "to_world", "to_pixel", "task", "state",
-             "image", "depth", "look", "camera", "things", "surface", "gs_look", "gs_stats")
+             "image", "depth", "look", "camera", "things", "surface", "gs_look", "gs_stats", "look_memory", "recall")
 #: the fingers stop closing farther apart than this when they hold something (m)
 HOLD_MIN_M = 0.004
 #: in a light hold (``light_hold``), a gap within this much (m) of the one the fingers are set at: they hold nothing
@@ -225,6 +226,7 @@ class ArmHost:
             from ..vision.geo3d_client import Geo3DClient
             self.geo3d = Geo3DClient(geo3d_url)
         self._normals: dict[str, np.ndarray] = {}
+        self.scene_memory = SceneMemory()
         self._depth_conf: dict[str, np.ndarray] = {}
         self._gs_scene_id = f"ep_{id(self)}"
         self._gs_stats_cache: dict[str, Any] = {}
@@ -600,6 +602,7 @@ class ArmHost:
         light = self.light_hold is not None and isinstance(opening, str) and opening.lower() == "light"
         g = 0.0 if light else opening_of(opening)
         before = self._width()
+        was_holding = bool(self.holding)
         res = self._call("gripper", opening=g)["result"]
         self.grip_goal = g
         self.hold_gap = None
@@ -632,6 +635,11 @@ class ArmHost:
                 else:
                     self.hold_gap = gap
         self.holding = holding
+        tcp_pos = self._tcp()[:3, 3]
+        if g <= 0.05 or (holding and not was_holding):
+            self.scene_memory.record_grasp(tcp_pos, int(self.session.step or 0), bool(holding))
+        elif was_holding and not holding:
+            self.scene_memory.record_release(tcp_pos, int(self.session.step or 0), True)
         if self.scene is not None:  # what the fingers hold moves with the hand (measure looks for it there)
             if holding:
                 self.scene.grasped(self._tcp())
@@ -766,6 +774,14 @@ class ArmHost:
                     depth_arr = obs["depth"][cam]
                 views[cam] = DepthView(cam, image, depth_arr, camera, np.asarray(robot, bool),
                                        step=int(obs["step"]))
+                try:
+                    self.scene_memory.add_keyframe(cam, camera.pose, camera.fx, image, int(obs["step"]))
+                    self.scene_memory.update_visibility_from_depth(
+                        camera.pose, camera.fx, camera.fy, camera.cx, camera.cy,
+                        depth_arr, np.asarray(robot, bool), int(obs["step"]),
+                    )
+                except Exception:
+                    pass
             self._views = (step, views)
         return self._views[1]
 
@@ -782,7 +798,23 @@ class ArmHost:
         return self._need_scene().find(self.check_cam(cam), text, at=at, points=points, labels=labels, box=box)
 
     def _measure(self, target, *, cams="auto"):
-        return self._need_scene().measure(target, cams=cams)
+        res = self._need_scene().measure(target, cams=cams)
+        try:
+            items = res if isinstance(res, (list, tuple)) else [res]
+            for it in items:
+                c = getattr(it, "center", None)
+                if c is not None and len(c) >= 3:
+                    lbl = getattr(it, "label", None) or (target if isinstance(target, str) else "object")
+                    self.scene_memory.observe_object(
+                        str(lbl),
+                        c,
+                        top_z=getattr(it, "top", None),
+                        size=getattr(it, "size", None),
+                        step=self.session.step,
+                    )
+        except Exception:
+            pass
+        return res
 
     def _to_world(self, cam, xy, *, z=None, pair=None):
         return spot(self.views(), self.check_cam(cam), xy, z=z, pair=pair, check_cam=self.check_cam)
@@ -811,6 +843,39 @@ class ArmHost:
             )
         from ..vision.geo3d_client import summarize_surface
         return summarize_surface(self._normals[cam], views[cam].depth, xy)
+
+    def _recall(self, name=None):
+        """Return perception-driven 3D Spatial + Episodic Memory summary (no simulator cheating)."""
+        parts = []
+        sp = self.scene_memory.spatial_lines(name)
+        if sp:
+            parts.append("3D Spatial Memory:\n- " + "\n- ".join(sp))
+        ep = self.scene_memory.episodic_lines()
+        if ep:
+            parts.append("Episodic Action Memory:\n- " + "\n- ".join(ep))
+        return "\n\n".join(parts) if parts else "(Scene memory is empty; measure objects first.)"
+
+    def _look_memory(self, pos, look_at=None, *, note=None):
+        """Retrieve the real historical keyframe closest to (pos, look_at) with zero rendering artifacts."""
+        kf = self.scene_memory.retrieve_keyframe(pos, look_at)
+        if kf is None:
+            raise Refused("look_memory: no historical keyframes recorded yet")
+        caption = f"memory keyframe #{kf.kf_id} ({kf.cam}, turn {kf.turn}, step {kf.step})"
+        if note:
+            caption += f" | {note}"
+        self.attach("memory_kf", kf.image, caption)
+        return {"kf_id": kf.kf_id, "cam": kf.cam, "turn": kf.turn, "step": kf.step}
+
+    def memory_note(self, mode: str = "dual", turn: int = 0) -> str | None:
+        self.scene_memory.set_turn(turn)
+        m = (mode or "none").strip().lower()
+        if m == "spatial":
+            return self.scene_memory.format_spatial_note()
+        if m == "episodic":
+            return self.scene_memory.format_episodic_note()
+        if m == "dual":
+            return self.scene_memory.format_dual_note()
+        return None
 
     def _gs_look(self, pos, look_at, *, focal=480.0, note=None):
         if self.geo3d is None or self.depth_source != "gs":

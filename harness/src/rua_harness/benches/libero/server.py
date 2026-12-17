@@ -55,6 +55,26 @@ class Server(ArmServer):
     def home_goal(self) -> np.ndarray:
         return self.start_tcp.copy()
 
+    def op_objects(self) -> dict:
+        """Ground-truth poses of the task's movable objects and fixtures (arm frame), for the
+        oracle scene-memory experiments (``oracle_memory``); never used by the default harness."""
+        rs = self.sim.rs
+        data = rs.sim.data._data
+        ids = getattr(rs, "obj_body_id", {}) or {}
+        out = []
+        for kind, names in (("object", list(getattr(rs, "objects_dict", {}).keys())),
+                            ("fixture", list(getattr(rs, "fixtures_dict", {}).keys()))):
+            for name in names:
+                i = ids.get(name)
+                if i is None:
+                    continue
+                pose = np.eye(4)
+                pose[:3, :3] = data.xmat[i].reshape(3, 3)
+                pose[:3, 3] = data.xpos[i]
+                p = (self.sim.to_start @ pose)[:3, 3]
+                out.append({"name": str(name), "kind": kind, "xyz": [round(float(v), 4) for v in p]})
+        return {"objects": out}
+
 
 if __name__ == "__main__":
     serve_main(sys.argv[1:], Server())
