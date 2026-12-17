@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MiniRUA Live 3DGS Viewer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0d1017; color: #e6edf3; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; display: flex; height: 100vh; overflow: hidden; }
+  #viewport { flex: 1; position: relative; display: flex; align-items: center; justify-content: center; background: #07090e; cursor: grab; user-select: none; }
+  #viewport:active { cursor: grabbing; }
+  #frame { max-width: 100%; max-height: 100%; width: auto; height: auto; border-radius: 6px; box-shadow: 0 0 28px rgba(0,0,0,0.65); pointer-events: none; }
+  #hud { position: absolute; top: 12px; left: 14px; background: rgba(13,16,23,0.82); border: 1px solid #2b3240; border-radius: 8px; padding: 8px 12px; font-size: 13px; line-height: 1.5; backdrop-filter: blur(6px); }
+  #hud b { color: #7ee787; }
+  #hint { position: absolute; bottom: 12px; left: 14px; background: rgba(13,16,23,0.72); padding: 6px 10px; border-radius: 6px; font-size: 12px; color: #9aa5b4; }
+  #sidebar { width: 310px; background: #141923; border-left: 1px solid #262d3d; padding: 14px; display: flex; flex-direction: column; gap: 12px; overflow-y: auto; }
+  h2 { font-size: 15px; font-weight: 600; color: #fff; display: flex; align-items: center; justify-content: space-between; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 10px; background: #1f6feb; color: #fff; }
+  .card { background: #1a2130; border: 1px solid #2a3345; border-radius: 8px; padding: 10px; }
+  .card-title { font-size: 12px; color: #8b949e; margin-bottom: 8px; text-transform: uppercase; letter-spacing: 0.5px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  button { background: #232c3d; color: #e6edf3; border: 1px solid #354054; border-radius: 6px; padding: 6px 8px; font-size: 12px; cursor: pointer; transition: background 0.15s; }
+  button:hover { background: #2f3b52; }
+  button.active { background: #238636; border-color: #2ea043; color: #fff; }
+  select, input[type="range"] { width: 100%; background: #0d1017; color: #e6edf3; border: 1px solid #354054; border-radius: 5px; padding: 5px; font-size: 12px; }
+  .stat-row { display: flex; justify-content: space-between; font-size: 12.5px; padding: 2px 0; }
+  .stat-val { font-family: ui-monospace, SFMono-Regular, monospace; color: #79c0ff; }
+  #timeline { flex: 1; min-height: 120px; max-height: 260px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 11.5px; color: #b1bac4; line-height: 1.5; }
+  .log-item { border-bottom: 1px solid #232c3d; padding: 3px 0; }
+</style>
+</head>
+<body>
+  <div id="viewport">
+    <img id="frame" alt="Waiting for 3DGS scene..." />
+    <div id="hud">
+      <div>Scene: <b id="hud-scene">-</b> | Round: <b id="hud-round">0</b></div>
+      <div>GS: <b id="hud-gs">0</b> | KFs: <b id="hud-kf">0</b> | Steps: <b id="hud-steps">0</b> | PSNR: <b id="hud-psnr">0.0</b> dB</div>
+    </div>
+    <div id="hint">左键拖拽：360°旋转 | 滚轮：缩放 | 右键拖拽：平移</div>
+  </div>
+
+  <div id="sidebar">
+    <h2>MiniRUA 3DGS Live <span class="badge" id="status-badge">LIVE</span></h2>
+
+    <div class="card">
+      <div class="card-title">Scene Selection</div>
+      <select id="scene-select"><option value="">Auto (Active Scene)</option></select>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Camera Presets</div>
+      <div class="grid">
+        <button onclick="setPreset('top')">正俯视 Top-Down</button>
+        <button onclick="setPreset('oblique')">45° 斜视</button>
+        <button onclick="setPreset('closeup')">碗盘特写</button>
+        <button onclick="setPreset('side')">侧视检验</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Display & Refresh</div>
+      <div class="grid" style="margin-bottom:8px;">
+        <button id="btn-rgb" class="active" onclick="setMode('rgb')">RGB 彩图</button>
+        <button id="btn-depth" onclick="setMode('depth')">Depth 深度</button>
+      </div>
+      <div class="grid">
+        <button id="btn-auto" class="active" onclick="toggleAuto()">自动刷新: 开</button>
+        <button onclick="requestRender(true)">手动刷新</button>
+      </div>
+      <div style="margin-top:8px; font-size:12px; color:#8b949e;">
+        Focal (变焦): <span id="focal-val">480</span>
+        <input type="range" id="focal-slider" min="260" max="900" value="480" oninput="onFocal(this.value)" />
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Live Camera Pose</div>
+      <div class="stat-row"><span>Position</span><span class="stat-val" id="cam-pos">-</span></div>
+      <div class="stat-row"><span>Look At</span><span class="stat-val" id="cam-tgt">-</span></div>
+      <div class="stat-row"><span>Render Latency</span><span class="stat-val" id="cam-ms">-</span></div>
+    </div>
+
+    <div class="card" style="flex:1; display:flex; flex-direction:column;">
+      <div class="card-title">Update Timeline (每轮演进)</div>
+      <div id="timeline"><div class="log-item">等待 3DGS 场景初始化...</div></div>
+    </div>
+  </div>
+
+<script>
+const cam = {
+  target: [0.58, 0.20, 0.03],
+  radius: 0.55,
+  azim: 0.0,     // radians around +z
+  elev: 1.48,    // radians above xy plane (pi/2 = straight top-down)
+  focal: 480,
+};
+let renderMode = 'rgb';
+let autoRefresh = true;
+let selectedScene = '';
+let inFlight = false;
+let dirty = true;
+let lastLoggedKey = '';
+
+function getCamPos() {
+  const ce = Math.cos(cam.elev), se = Math.sin(cam.elev);
+  return [
+    cam.target[0] - cam.radius * ce * Math.cos(cam.azim),
+    cam.target[1] - cam.radius * ce * Math.sin(cam.azim),
+    cam.target[2] + cam.radius * se,
+  ];
+}
+
+function setPreset(name) {
+  if (name === 'top') {
+    cam.target = [0.58, 0.20, 0.02]; cam.radius = 0.52; cam.azim = 0.0; cam.elev = 1.54; cam.focal = 440;
+  } else if (name === 'oblique') {
+    cam.target = [0.56, 0.16, 0.04]; cam.radius = 0.72; cam.azim = 0.0; cam.elev = 0.78; cam.focal = 520;
+  } else if (name === 'closeup') {
+    cam.target = [0.58, 0.22, 0.03]; cam.radius = 0.30; cam.azim = 0.25; cam.elev = 1.15; cam.focal = 560;
+  } else if (name === 'side') {
+    cam.target = [0.58, 0.20, 0.05]; cam.radius = 0.60; cam.azim = 1.57; cam.elev = 0.45; cam.focal = 520;
+  }
+  document.getElementById('focal-slider').value = cam.focal;
+  document.getElementById('focal-val').textContent = cam.focal;
+  dirty = true;
+  requestRender(true);
+}
+
+function setMode(m) {
+  renderMode = m;
+  document.getElementById('btn-rgb').classList.toggle('active', m === 'rgb');
+  document.getElementById('btn-depth').classList.toggle('active', m === 'depth');
+  dirty = true;
+  requestRender(true);
+}
+
+function toggleAuto() {
+  autoRefresh = !autoRefresh;
+  const b = document.getElementById('btn-auto');
+  b.classList.toggle('active', autoRefresh);
+  b.textContent = autoRefresh ? '自动刷新: 开' : '自动刷新: 关';
+}
+
+function onFocal(v) {
+  cam.focal = parseFloat(v);
+  document.getElementById('focal-val').textContent = v;
+  dirty = true;
+}
+
+// Mouse interaction on viewport
+const vp = document.getElementById('viewport');
+let dragMode = null, lastX = 0, lastY = 0;
+vp.addEventListener('contextmenu', e => e.preventDefault());
+vp.addEventListener('mousedown', e => {
+  dragMode = (e.button === 2 || e.shiftKey) ? 'pan' : 'orbit';
+  lastX = e.clientX; lastY = e.clientY;
+});
+window.addEventListener('mouseup', () => { dragMode = null; });
+window.addEventListener('mousemove', e => {
+  if (!dragMode) return;
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  lastX = e.clientX; lastY = e.clientY;
+  if (dragMode === 'orbit') {
+    cam.azim -= dx * 0.008;
+    cam.elev = Math.max(0.08, Math.min(1.56, cam.elev + dy * 0.008));
+  } else {
+    const s = cam.radius * 0.0018;
+    const ca = Math.cos(cam.azim), sa = Math.sin(cam.azim);
+    cam.target[0] += (dy * ca + dx * sa) * s;
+    cam.target[1] += (dy * sa - dx * ca) * s;
+  }
+  dirty = true;
+});
+vp.addEventListener('wheel', e => {
+  e.preventDefault();
+  cam.radius = Math.max(0.12, Math.min(2.2, cam.radius * (1 + e.deltaY * 0.001)));
+  dirty = true;
+}, { passive: false });
+
+document.getElementById('scene-select').addEventListener('change', e => {
+  selectedScene = e.target.value;
+  dirty = true;
+  requestRender(true);
+});
+
+async function pollScenes() {
+  try {
+    const r = await fetch('/viewer/state');
+    if (!r.ok) return;
+    const st = await r.json();
+    const sel = document.getElementById('scene-select');
+    const curVal = sel.value;
+    const ids = st.scene_ids || [];
+    if (sel.options.length - 1 !== ids.length) {
+      sel.innerHTML = '<option value="">Auto (' + (st.active_scene_id || 'none') + ')</option>';
+      for (const id of ids) {
+        const opt = document.createElement('option');
+        opt.value = id; opt.textContent = id;
+        sel.appendChild(opt);
+      }
+      sel.value = curVal;
+    }
+  } catch (_) {}
+}
+
+async function requestRender(force = false) {
+  if (inFlight) return;
+  if (!force && !dirty && !autoRefresh) return;
+  inFlight = true;
+  dirty = false;
+  const t0 = performance.now();
+  const pos = getCamPos();
+  document.getElementById('cam-pos').textContent = pos.map(v => v.toFixed(2)).join(', ');
+  document.getElementById('cam-tgt').textContent = cam.target.map(v => v.toFixed(2)).join(', ');
+  try {
+    const resp = await fetch('/viewer/render', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        scene_id: selectedScene || null,
+        pos: pos,
+        look_at: cam.target,
+        focal: cam.focal,
+        width: 640,
+        height: 480,
+        mode: renderMode,
+      }),
+    });
+    const data = await resp.json();
+    if (data.ok && data.image_b64) {
+      document.getElementById('frame').src = 'data:image/jpeg;base64,' + data.image_b64;
+      document.getElementById('hud-scene').textContent = data.scene_id || '-';
+      document.getElementById('hud-round').textContent = data.update_count ?? 0;
+      document.getElementById('hud-gs').textContent = (data.num_gaussians || 0).toLocaleString();
+      document.getElementById('hud-kf').textContent = data.num_keyframes || 0;
+      document.getElementById('hud-steps').textContent = data.total_opt_steps || 0;
+      document.getElementById('hud-psnr').textContent = (data.psnr || 0).toFixed(2);
+      document.getElementById('cam-ms').textContent = Math.round(performance.now() - t0) + ' ms';
+      document.getElementById('status-badge').textContent = 'LIVE';
+
+      const key = `${data.scene_id}|${data.update_count}|${Math.floor((data.total_opt_steps || 0)/100)}`;
+      if (key !== lastLoggedKey) {
+        lastLoggedKey = key;
+        const tl = document.getElementById('timeline');
+        const div = document.createElement('div');
+        div.className = 'log-item';
+        div.textContent = `[R${data.update_count}] GS=${(data.num_gaussians||0).toLocaleString()} KF=${data.num_keyframes} step=${data.total_opt_steps} PSNR=${(data.psnr||0).toFixed(1)}dB`;
+        tl.prepend(div);
+        while (tl.children.length > 40) tl.removeChild(tl.lastChild);
+      }
+    } else {
+      document.getElementById('status-badge').textContent = 'WAITING';
+    }
+  } catch (err) {
+    document.getElementById('status-badge').textContent = 'OFFLINE';
+  } finally {
+    inFlight = false;
+  }
+}
+
+setInterval(pollScenes, 1500);
+setInterval(() => requestRender(false), 260);
+pollScenes();
+requestRender(true);
+</script>
+</body>
+</html>

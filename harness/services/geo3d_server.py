@@ -16,6 +16,7 @@ import signal
 import sys
 import threading
 import time
+from typing import Any
 import zlib
 
 import cv2
@@ -179,6 +180,17 @@ class Geo3DEngine:
         self.multiview_vggt = os.environ.get("RUA_VGGT_MULTIVIEW", "1") == "1"
         self.max_vggt_refs = int(os.environ.get("RUA_VGGT_MAX_REFS", "4"))
         self.vggt_ref_views: dict[str, list[dict]] = {}
+        self.gs_init_mode = os.environ.get("RUA_GS_INIT_MODE", "vggt").strip().lower()
+        self.gs_min_views = int(os.environ.get("RUA_GS_MIN_VIEWS", "0"))
+        self._pending_gs_views: dict[str, list[dict]] = {}
+        self.anysplat_joint_reinit = os.environ.get("RUA_ANYSPLAT_JOINT_REINIT", "1") == "1"
+        self.anysplat_max_views = int(os.environ.get("RUA_ANYSPLAT_MAX_VIEWS", "12"))
+        self._anysplat_views: dict[str, list[dict]] = {}
+        self.anysplat: Any = None
+        if self.gs_init_mode == "anysplat":
+            from anysplat_init import AnySplatInitializer
+            anysplat_dir = os.environ.get("RUA_ANYSPLAT_DIR", "/pfs/slfan/SIDAZHU/models/AnySplat")
+            self.anysplat = AnySplatInitializer(model_dir=anysplat_dir, device=self.device)
         self._stream_lock = threading.Lock()
         self._stream_queue: deque[tuple[str, list[dict], int]] = deque(maxlen=4)
         self._stop_event = threading.Event()
@@ -186,8 +198,9 @@ class Geo3DEngine:
         self._bg_thread.start()
         print(
             f"[Geo3D] VGGT-1B ready in {self.load_s}s on {self.device} "
-            f"(gs_steps={self.default_gs_steps}, init_steps={self.init_gs_steps}, "
-            f"async={self.async_gs}, continuous={self.continuous_gs}, multiview_vggt={self.multiview_vggt})",
+            f"(gs_init={self.gs_init_mode}, gs_min_views={self.gs_min_views}, gs_steps={self.default_gs_steps}, "
+            f"init_steps={self.init_gs_steps}, async={self.async_gs}, continuous={self.continuous_gs}, "
+            f"multiview_vggt={self.multiview_vggt})",
             flush=True,
         )
 
@@ -403,6 +416,76 @@ class Geo3DEngine:
             "views": results,
         }
 
+    def _ingest_scene_locked(
+        self,
+        scene_id: str,
+        scene: OnlineGaussianScene,
+        gs_inputs: list[dict],
+        *,
+        use_async: bool,
+        target_steps: int,
+    ) -> dict:
+        """Internal helper (caller holds self.lock): initialize/update OnlineGaussianScene."""
+        anysplat_meta = None
+        skip_bp = False
+        if self.gs_init_mode == "anysplat" and self.anysplat is not None:
+            buf = self._anysplat_views.setdefault(scene_id, [])
+            added_new = False
+            for item in gs_inputs:
+                pos = np.asarray(item["pose"], dtype=np.float64)[:3, 3]
+                view_rec = {
+                    "image": item["image"],
+                    "pose": item["pose"],
+                    "robot": item["robot"],
+                    "fx": item["fx"],
+                    "fy": item["fy"],
+                    "W": item["W"],
+                    "H": item["H"],
+                }
+                if not buf:
+                    buf.append(view_rec)
+                    added_new = True
+                else:
+                    dists = [float(np.linalg.norm(pos - np.asarray(b["pose"], dtype=np.float64)[:3, 3])) for b in buf]
+                    if min(dists) > 0.04 and len(buf) < self.anysplat_max_views:
+                        buf.append(view_rec)
+                        added_new = True
+
+            need_ff_init = (scene.means3D is None and len(buf) >= 2) or (
+                self.anysplat_joint_reinit and added_new and len(buf) >= 2 and len(buf) <= self.anysplat_max_views
+            )
+            if need_ff_init:
+                ff = self.anysplat.predict_world_gaussians(buf, max_gaussians=scene.max_gaussians)
+                scene.set_gaussians_from_feedforward(
+                    ff["means3D"], ff["scales"], ff["quats_wxyz"], ff["rgb"], ff["opacities"]
+                )
+                anysplat_meta = {
+                    "num_views": ff["num_views"],
+                    "num_gaussians": ff["num_gaussians"],
+                    "sim3_scale": ff["sim3_scale"],
+                    "sim3_rmse_m": ff["sim3_rmse_m"],
+                    "elapsed_ms": ff["elapsed_ms"],
+                }
+            skip_bp = scene.means3D is not None
+
+        if use_async:
+            init_s = min(self.init_gs_steps, target_steps)
+            stats = scene.ingest_views(
+                gs_inputs,
+                init_steps=init_s,
+                target_steps=target_steps,
+                skip_backproject_append=skip_bp,
+            )
+        else:
+            stats = scene.update(
+                gs_inputs,
+                steps=target_steps,
+                skip_backproject_append=skip_bp,
+            )
+        if anysplat_meta is not None:
+            stats["anysplat"] = anysplat_meta
+        return stats
+
     def gs_update(
         self,
         scene_id: str,
@@ -423,11 +506,40 @@ class Geo3DEngine:
             if scene is None:
                 scene = OnlineGaussianScene(self.device)
                 self.gs_scenes[scene_id] = scene
-            if use_async:
-                init_s = min(self.init_gs_steps, target_steps)
-                stats = scene.ingest_views(gs_inputs, init_steps=init_s, target_steps=target_steps)
+
+            # Deferred 3DGS cold-start: use fast VGGT depth+normals on early rounds until enough diverse views arrive
+            if scene.means3D is None and self.gs_min_views > 0:
+                pending = self._pending_gs_views.setdefault(scene_id, [])
+                for item in gs_inputs:
+                    pos = np.asarray(item["pose"], dtype=np.float64)[:3, 3]
+                    if not pending:
+                        pending.append(item)
+                    else:
+                        dists = [float(np.linalg.norm(pos - np.asarray(p["pose"], dtype=np.float64)[:3, 3])) for p in pending]
+                        if min(dists) > 0.04:
+                            pending.append(item)
+                if len(pending) < self.gs_min_views:
+                    pred["gs"] = {
+                        "deferred": True,
+                        "buffered_views": len(pending),
+                        "min_views": self.gs_min_views,
+                        "num_gaussians": 0,
+                        "num_keyframes": 0,
+                        "psnr": 0.0,
+                        "elapsed_ms": 0.0,
+                    }
+                    return pred
+                gs_inputs_batch = self._pending_gs_views.pop(scene_id)
             else:
-                stats = scene.update(gs_inputs, steps=target_steps)
+                gs_inputs_batch = gs_inputs
+
+            stats = self._ingest_scene_locked(
+                scene_id,
+                scene,
+                gs_inputs_batch,
+                use_async=use_async,
+                target_steps=target_steps,
+            )
 
             if use_gs_depth:
                 for item in gs_inputs:
@@ -485,6 +597,18 @@ class Geo3DEngine:
         with self.lock:
             self._active_scene_id = scene_id
             scene = self.gs_scenes.get(scene_id)
+            if (scene is None or scene.means3D is None) and self._pending_gs_views.get(scene_id):
+                if scene is None:
+                    scene = OnlineGaussianScene(self.device)
+                    self.gs_scenes[scene_id] = scene
+                pending = self._pending_gs_views.pop(scene_id)
+                self._ingest_scene_locked(
+                    scene_id,
+                    scene,
+                    pending,
+                    use_async=False,
+                    target_steps=min(self.init_gs_steps, self.default_gs_steps),
+                )
             if scene is None or scene.means3D is None:
                 raise ValueError(f"3DGS scene {scene_id!r} not initialized")
             if pose is not None:
@@ -511,10 +635,83 @@ class Geo3DEngine:
             "psnr": round(scene.last_psnr, 2),
         }
 
+    def viewer_state(self) -> dict:
+        with self.lock:
+            ids = list(self.gs_scenes.keys())
+            active = self._active_scene_id if self._active_scene_id in self.gs_scenes else (ids[-1] if ids else None)
+            info = {}
+            if active is not None:
+                sc = self.gs_scenes[active]
+                info = {
+                    "num_gaussians": int(sc.means3D.shape[0]) if sc.means3D is not None else 0,
+                    "num_keyframes": len(sc.keyframes),
+                    "total_opt_steps": int(sc.total_opt_steps),
+                    "pending_opt_steps": int(sc.pending_opt_steps),
+                    "update_count": int(sc.update_count),
+                    "psnr": round(float(sc.last_psnr), 2),
+                }
+        return {"ok": True, "scene_ids": ids, "active_scene_id": active, "active": info}
+
+    def viewer_render(
+        self,
+        *,
+        scene_id: str | None = None,
+        pos: list[float],
+        look_at: list[float],
+        focal: float = 480.0,
+        width: int = 640,
+        height: int = 480,
+        mode: str = "rgb",
+    ) -> dict:
+        with self.lock:
+            sid = scene_id if (scene_id and scene_id in self.gs_scenes) else self._active_scene_id
+            if sid is None or sid not in self.gs_scenes:
+                if self.gs_scenes:
+                    sid = list(self.gs_scenes.keys())[-1]
+                else:
+                    return {"ok": False, "error": "no active 3DGS scene yet"}
+            sc = self.gs_scenes[sid]
+            if sc.means3D is None:
+                return {"ok": False, "error": "scene empty"}
+            pose_arr = look_at_gl_pose(np.asarray(pos, dtype=np.float32), np.asarray(look_at, dtype=np.float32))
+            cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
+            rgb, depth = sc.render_view(pose_arr, focal, focal, cx, cy, width, height)
+            meta = {
+                "scene_id": sid,
+                "num_gaussians": int(sc.means3D.shape[0]),
+                "num_keyframes": len(sc.keyframes),
+                "total_opt_steps": int(sc.total_opt_steps),
+                "pending_opt_steps": int(sc.pending_opt_steps),
+                "update_count": int(sc.update_count),
+                "psnr": round(float(sc.last_psnr), 2),
+            }
+
+        if mode == "depth":
+            d_valid = depth > 0.05
+            if np.any(d_valid):
+                d_lo = float(np.percentile(depth[d_valid], 2))
+                d_hi = float(np.percentile(depth[d_valid], 98))
+                norm = np.clip((depth - d_lo) / max(d_hi - d_lo, 1e-4), 0.0, 1.0)
+                gray = ((1.0 - norm) * 255.0).astype(np.uint8)
+                vis_bgr = cv2.applyColorMap(gray, cv2.COLORMAP_TURBO)
+                vis_rgb = cv2.cvtColor(vis_bgr, cv2.COLOR_BGR2RGB)
+                vis_rgb[~d_valid] = 0
+            else:
+                vis_rgb = np.zeros_like(rgb)
+            img_out = vis_rgb
+        else:
+            img_out = rgb
+
+        buf = io.BytesIO()
+        Image.fromarray(img_out).save(buf, format="JPEG", quality=85)
+        return {"ok": True, "image_b64": base64.b64encode(buf.getvalue()).decode("ascii"), **meta}
+
     def gs_reset(self, scene_id: str) -> dict:
         with self.lock:
             existed = self.gs_scenes.pop(scene_id, None) is not None
             self.vggt_ref_views.pop(scene_id, None)
+            self._anysplat_views.pop(scene_id, None)
+            self._pending_gs_views.pop(scene_id, None)
             if self._active_scene_id == scene_id:
                 self._active_scene_id = None
         return {"ok": True, "removed": existed}
@@ -544,7 +741,10 @@ def main() -> int:
     ap.add_argument("--checkpoint", type=Path, default=Path("/pfs/slfan/SIDAZHU/models/VGGT-1B/model.pt"))
     ap.add_argument("--img-size", type=int, default=392)
     ap.add_argument("--pid-file", type=Path, default=None)
+    ap.add_argument("--viewer", action="store_true", help="Enable interactive Web 3DGS viewer at /viewer")
     args = ap.parse_args()
+    viewer_enabled = bool(args.viewer) or (os.environ.get("RUA_GS_VIEWER", "0") == "1")
+    viewer_html_path = Path(__file__).with_name("gs_viewer.html")
 
     engine = Geo3DEngine(args.checkpoint, img_size=args.img_size)
     if args.pid_file is not None:
@@ -565,7 +765,16 @@ def main() -> int:
 
         def do_GET(self):
             if self.path == "/health":
-                self.reply(200, {"ok": True, "model": "VGGT-1B", "load_s": engine.load_s})
+                self.reply(200, {"ok": True, "model": "VGGT-1B", "load_s": engine.load_s, "viewer": viewer_enabled})
+            elif self.path in ("/viewer", "/viewer/") and viewer_enabled:
+                raw = viewer_html_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            elif self.path == "/viewer/state" and viewer_enabled:
+                self.reply(200, engine.viewer_state())
             else:
                 self.reply(404, {"ok": False, "error": "not found"})
 
@@ -612,6 +821,17 @@ def main() -> int:
                         height=int(body.get("height", 512)),
                     )
                     self.reply(200, res)
+                elif self.path == "/viewer/render" and viewer_enabled:
+                    res = engine.viewer_render(
+                        scene_id=body.get("scene_id"),
+                        pos=body.get("pos", [0.58, 0.20, 0.55]),
+                        look_at=body.get("look_at", [0.58, 0.20, 0.03]),
+                        focal=float(body.get("focal", 480.0)),
+                        width=int(body.get("width", 640)),
+                        height=int(body.get("height", 480)),
+                        mode=str(body.get("mode", "rgb")),
+                    )
+                    self.reply(200, res)
                 elif self.path == "/gs_reset":
                     res = engine.gs_reset(body["scene_id"])
                     self.reply(200, res)
@@ -636,6 +856,8 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     print(f"[Geo3D] listening on http://{args.host}:{args.port}", flush=True)
+    if viewer_enabled:
+        print(f"[Geo3D] Interactive 3DGS Viewer: http://{args.host}:{args.port}/viewer", flush=True)
     try:
         srv.serve_forever()
     finally:

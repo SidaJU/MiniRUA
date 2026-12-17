@@ -152,6 +152,8 @@ class OnlineGaussianScene:
         self.last_psnr: float = 0.0
         self.pending_opt_steps: int = 0
         self.total_opt_steps: int = 0
+        self.update_count: int = 0
+        self.use_depth_loss: bool = True
         self._recent_kfs: list[dict[str, Any]] = []
         self._recent_steps_left: int = 0
         self._grad_accum: torch.Tensor | None = None
@@ -204,7 +206,7 @@ class OnlineGaussianScene:
         means2D = torch.zeros_like(self.means3D, requires_grad=True, device=self.device)
         if return_means2d and self.means3D.requires_grad:
             means2D.retain_grad()
-        scales = torch.exp(self.log_scales).clamp(0.0004, 0.035)
+        scales = torch.exp(self.log_scales).clamp(0.0004, 0.015)
         rots = F.normalize(self.quats, dim=-1)
         opacities = torch.sigmoid(self.opacity_logits)
 
@@ -403,7 +405,19 @@ class OnlineGaussianScene:
             return 0
         with torch.no_grad():
             op = torch.sigmoid(self.opacity_logits[:, 0])
-            keep_op = op > 0.02
+            sc = torch.exp(self.log_scales).clamp(0.0004, 0.015)
+            s_sorted = torch.sort(sc, dim=-1).values  # [thin, mid, max]
+            st_max = s_sorted[:, 2]
+            st_mid = s_sorted[:, 1].clamp(min=1e-4)
+            aspect = st_max / st_mid
+            pts = self.means3D.detach()
+            in_ws = (
+                (pts[:, 0] >= 0.10) & (pts[:, 0] <= 0.95)
+                & (pts[:, 1] >= -0.50) & (pts[:, 1] <= 0.50)
+                & (pts[:, 2] >= -0.05) & (pts[:, 2] <= 0.45)
+            )
+            bad_needle = (aspect > 6.0) | (in_ws & ((st_max > 0.014) | (aspect > 5.0)))
+            keep_op = (op > 0.04) & (~bad_needle)
             if int((~keep_op).sum()) > 0 and int(keep_op.sum()) > 500:
                 grad_accum = grad_accum[keep_op]
                 self._keep_mask(keep_op)
@@ -445,11 +459,38 @@ class OnlineGaussianScene:
             self._init_optimizer()
             return int(idx.numel())
 
+    def set_gaussians_from_feedforward(
+        self,
+        means3D: np.ndarray,
+        scales: np.ndarray,
+        quats_wxyz: np.ndarray,
+        rgb: np.ndarray,
+        opacities: np.ndarray,
+    ) -> None:
+        """Initialize or replace the 3DGS field directly from a feed-forward 3DGS model (e.g. AnySplat)."""
+        pts = torch.from_numpy(np.asarray(means3D, dtype=np.float32)).to(self.device)
+        sc = torch.from_numpy(np.asarray(scales, dtype=np.float32)).to(self.device).clamp(0.0004, 0.020)
+        q = torch.from_numpy(np.asarray(quats_wxyz, dtype=np.float32)).to(self.device)
+        q = q / q.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+        cols = torch.from_numpy(np.asarray(rgb, dtype=np.float32)).to(self.device).clamp(0.01, 0.99)
+        op = torch.from_numpy(np.asarray(opacities, dtype=np.float32)).to(self.device).clamp(0.01, 0.99)
+        if op.ndim == 1:
+            op = op.unsqueeze(-1)
+
+        self.means3D = pts.detach().requires_grad_(True)
+        self.rgb_logits = _logit(cols).detach().requires_grad_(True)
+        self.log_scales = torch.log(sc).detach().requires_grad_(True)
+        self.quats = q.detach().requires_grad_(True)
+        self.opacity_logits = _logit(op).detach().requires_grad_(True)
+        self.use_depth_loss = False
+        self._init_optimizer()
+
     def ingest_views(
         self,
         views_data: list[dict[str, Any]],
         init_steps: int = 24,
         target_steps: int = 240,
+        skip_backproject_append: bool = False,
     ) -> dict[str, Any]:
         """Fast foreground ingest: add keyframes/points, prune stale splats, run brief init burst, queue rest."""
         t0 = time.monotonic()
@@ -517,25 +558,26 @@ class OnlineGaussianScene:
                     gs_d_t = torch.from_numpy(gs_d_np).to(self.device)
 
                     high_err = (err > 0.18) & mask_t
-                    if int(high_err.sum()) >= 25:
+                    if (not skip_backproject_append) and int(high_err.sum()) >= 25:
                         pruned_total += self._prune_stale_gaussians(
                             pose, kf["fx_t"], kf["fy_t"], kf["cx_t"], kf["cy_t"], tw, th,
                             high_err, gs_d_t, obs_depth_t=depth_t,
                         )
 
-                    need_up_mask = ((gs_d_t <= 0.05) | (err > 0.18)) & mask_t
+                    need_up_mask = ((gs_d_t <= 0.05) if skip_backproject_append else ((gs_d_t <= 0.05) | (err > 0.18))) & mask_t
                     need_up = F.interpolate(
                         need_up_mask.float().unsqueeze(0).unsqueeze(0),
                         size=(H, W), mode="nearest",
                     )[0, 0].cpu().numpy() > 0.5
 
-                if int(need_up.sum()) > 80:
+                if (not skip_backproject_append) and int(need_up.sum()) > 80:
                     pts_w, cols, log_s, quats = self._backproject_points(
                         rgb, depth, normal, pose, fx, fy, cx, cy, need_up, max_pts=10000
                     )
                     self._append_gaussians(pts_w, cols, log_s, quats)
 
         self.keyframes.extend(new_kfs)
+        self.update_count += 1
         max_kfs = int(os.environ.get("RUA_GS_MAX_KFS", "48"))
         if len(self.keyframes) > max_kfs:
             self.keyframes = [self.keyframes[0], self.keyframes[1]] + self.keyframes[-(max_kfs - 2) :]
@@ -586,26 +628,33 @@ class OnlineGaussianScene:
             l1 = ((rend - kf["rgb_t"]).abs() * m).sum() / (m.sum() * 3.0 + 1e-6)
             ssim_val = _masked_ssim(rend, kf["rgb_t"], m)
 
-            xyz_t = self._rasterize(
-                kf["pose"], kf["fx_t"], kf["fy_t"], kf["cx_t"], kf["cy_t"], kf["tw"], kf["th"],
-                self.means3D, bg,
-            )
-            r2 = kf["w2c_row2"]
-            z_pred = r2[0] * xyz_t[0] + r2[1] * xyz_t[1] + r2[2] * xyz_t[2] + r2[3]
-            d_valid = (
-                kf["mask_t"]
-                & (kf["depth_t"] > 0.05)
-                & (kf["depth_t"] < 2.2)
-                & (xyz_t.abs().sum(dim=0) > 1e-4)
-                & (z_pred > 0.05)
-            )
-            if bool(d_valid.any()):
-                l1_depth = (z_pred[d_valid] - kf["depth_t"][d_valid]).abs().mean()
+            if self.use_depth_loss:
+                xyz_t = self._rasterize(
+                    kf["pose"], kf["fx_t"], kf["fy_t"], kf["cx_t"], kf["cy_t"], kf["tw"], kf["th"],
+                    self.means3D, bg,
+                )
+                r2 = kf["w2c_row2"]
+                z_pred = r2[0] * xyz_t[0] + r2[1] * xyz_t[1] + r2[2] * xyz_t[2] + r2[3]
+                d_valid = (
+                    kf["mask_t"]
+                    & (kf["depth_t"] > 0.05)
+                    & (kf["depth_t"] < 2.2)
+                    & (xyz_t.abs().sum(dim=0) > 1e-4)
+                    & (z_pred > 0.05)
+                )
+                if bool(d_valid.any()):
+                    l1_depth = (z_pred[d_valid] - kf["depth_t"][d_valid]).abs().mean()
+                else:
+                    l1_depth = l1.new_tensor(0.0)
             else:
-                l1_depth = z_pred.new_tensor(0.0)
-            flatten_reg = torch.exp(self.log_scales).min(dim=-1).values.mean()
+                l1_depth = l1.new_tensor(0.0)
+            scales_cur = torch.exp(self.log_scales).clamp(0.0004, 0.015)
+            s_sorted = torch.sort(scales_cur, dim=-1).values
+            flatten_reg = s_sorted[:, 0].mean()
+            iso_reg = (s_sorted[:, 2] - s_sorted[:, 1]).abs().mean()
 
-            loss = 0.8 * l1 + 0.2 * (1.0 - ssim_val) + 0.15 * l1_depth + 0.05 * flatten_reg
+            depth_w = 0.15 if self.use_depth_loss else 0.0
+            loss = 0.8 * l1 + 0.2 * (1.0 - ssim_val) + depth_w * l1_depth + 0.05 * flatten_reg + 0.05 * iso_reg
             loss.backward()
             if means2D.grad is not None:
                 self._grad_accum += means2D.grad.detach().norm(dim=-1)
@@ -640,9 +689,19 @@ class OnlineGaussianScene:
             "psnr": round(self.last_psnr, 2),
         }
 
-    def update(self, views_data: list[dict[str, Any]], steps: int = 240) -> dict[str, Any]:
+    def update(
+        self,
+        views_data: list[dict[str, Any]],
+        steps: int = 240,
+        skip_backproject_append: bool = False,
+    ) -> dict[str, Any]:
         """Synchronous update: ingest views and run all `steps` immediately."""
-        return self.ingest_views(views_data, init_steps=steps, target_steps=steps)
+        return self.ingest_views(
+            views_data,
+            init_steps=steps,
+            target_steps=steps,
+            skip_backproject_append=skip_backproject_append,
+        )
 
     def save_snapshot(self, path: str | Path) -> dict[str, Any]:
         """Save current Gaussian splats to a .pt checkpoint file."""
