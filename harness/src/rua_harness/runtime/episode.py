@@ -258,11 +258,12 @@ class Episode:
             mem_mode = (s.memory_mode or "none").strip().lower()
             if mem_mode == "none" and s.oracle_memory:
                 mem_mode = "oracle"
-            # Always keep host's scene_memory turn counter synced
             host_obj = getattr(self.session, "host", None)
-            if host_obj is not None and hasattr(host_obj, "scene_memory"):
-                host_obj.scene_memory.set_turn(self.turns + 1)
+            if host_obj is not None and hasattr(host_obj, "_memory_enabled"):
+                host_obj._memory_enabled = (mem_mode != "none")
             if mem_mode != "none":
+                if host_obj is not None and hasattr(host_obj, "scene_memory"):
+                    host_obj.scene_memory.set_turn(self.turns + 1)
                 try:
                     extra = self.session.memory_note(mode=mem_mode, turn=self.turns + 1)
                 except Exception as exc:  # noqa: BLE001 - the memory is an aid, not worth the episode

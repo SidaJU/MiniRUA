@@ -238,6 +238,51 @@ class LiberoSim:
         return {"step": self.steps, "horizon": self.horizon, "success": self.success, "over": self.over,
                 "timing": dict(self.timings)}
 
+    def snapshot(self) -> dict:
+        """Capture exact MuJoCo physics state + controller goals + episode progress for deterministic restore/forking."""
+        ctrl_obj = getattr(self.rs.robots[0], "controller", None)
+        osc = {}
+        if ctrl_obj is not None:
+            for key in ("goal_pos", "goal_ori", "torques"):
+                val = getattr(ctrl_obj, key, None)
+                if val is not None:
+                    osc[key] = np.asarray(val, dtype=np.float64).copy().tolist()
+        return {
+            "state": self.rs.sim.get_state().flatten().tolist(),
+            "ctrl": np.asarray(self.data.ctrl, dtype=np.float64).copy().tolist() if self.data.ctrl.size else [],
+            "qacc_warmstart": np.asarray(self.data.qacc_warmstart, dtype=np.float64).copy().tolist()
+            if self.data.qacc_warmstart.size else [],
+            "osc": osc,
+            "steps": int(self.steps),
+            "success": bool(self.success),
+            "rs_timestep": int(getattr(self.rs, "timestep", self.steps)),
+            "rs_done": bool(getattr(self.rs, "done", False)),
+        }
+
+    def restore(self, snap: dict) -> dict:
+        """Restore a snapshot captured by :meth:`snapshot` and recompute derived kinematics."""
+        self.rs.sim.set_state_from_flattened(np.asarray(snap["state"], dtype=np.float64))
+        ctrl = snap.get("ctrl")
+        if ctrl and self.data.ctrl.size == len(ctrl):
+            self.data.ctrl[:] = np.asarray(ctrl, dtype=np.float64)
+        warm = snap.get("qacc_warmstart")
+        if warm and self.data.qacc_warmstart.size == len(warm):
+            self.data.qacc_warmstart[:] = np.asarray(warm, dtype=np.float64)
+        osc = snap.get("osc") or {}
+        ctrl_obj = getattr(self.rs.robots[0], "controller", None)
+        if ctrl_obj is not None and osc:
+            for key, val in osc.items():
+                setattr(ctrl_obj, key, np.asarray(val, dtype=np.float64).copy())
+        self.rs.sim.forward()
+        self.steps = int(snap["steps"])
+        self.success = bool(snap["success"])
+        if hasattr(self.rs, "timestep"):
+            self.rs.timestep = int(snap.get("rs_timestep", self.steps))
+        if hasattr(self.rs, "done"):
+            self.rs.done = bool(snap.get("rs_done", False))
+        self.drawn = False
+        return self.status()
+
     # -- poses (arm frame) -----------------------------------------------------------------------
     def body_world(self, name: str) -> np.ndarray:
         m, d = self.rs.sim.model._model, self.rs.sim.data._data

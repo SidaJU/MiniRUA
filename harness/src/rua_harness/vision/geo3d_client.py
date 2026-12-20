@@ -25,6 +25,52 @@ def _zb64_to_arr(b64_str: str, shape: tuple[int, ...]) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
 
 
+def compute_world_normals(
+    depth: np.ndarray,
+    pose_c2w_gl: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+) -> np.ndarray:
+    """Compute unit surface normals in world/arm frame from a metric depth map."""
+    H, W = depth.shape
+    d_smooth = depth.astype(np.float32)
+    try:
+        import cv2
+        d_smooth = cv2.GaussianBlur(d_smooth, (5, 5), 1.0)
+    except ImportError:
+        pass
+    u = np.arange(W, dtype=np.float32)[None, :]
+    v = np.arange(H, dtype=np.float32)[:, None]
+
+    # OpenGL camera coordinates: x right, y up, -z forward
+    x_cam = (u - cx) / fx * d_smooth
+    y_cam = -(v - cy) / fy * d_smooth
+    z_cam = -d_smooth
+    pts_cam = np.stack([x_cam, y_cam, z_cam], axis=-1)
+
+    R = pose_c2w_gl[:3, :3].astype(np.float32)
+    t = pose_c2w_gl[:3, 3].astype(np.float32)
+    pts_world = pts_cam @ R.T + t
+
+    dx = np.zeros_like(pts_world)
+    dy = np.zeros_like(pts_world)
+    dx[:, 1:-1, :] = pts_world[:, 2:, :] - pts_world[:, :-2, :]
+    dy[1:-1, :, :] = pts_world[2:, :, :] - pts_world[:-2, :, :]
+
+    # cross(dy, dx) points toward camera (+z_cam / upward on tabletop)
+    normals = np.cross(dy, dx)
+    norm = np.linalg.norm(normals, axis=-1, keepdims=True)
+    normals = normals / np.maximum(norm, 1e-8)
+
+    view_dir = t[None, None, :] - pts_world
+    dot = np.sum(normals * view_dir, axis=-1, keepdims=True)
+    normals = np.where(dot < 0, -normals, normals)
+    normals[d_smooth <= 0.02] = 0.0
+    return normals.astype(np.float32)
+
+
 def summarize_surface(
     normal_map: np.ndarray,
     depth_map: np.ndarray,

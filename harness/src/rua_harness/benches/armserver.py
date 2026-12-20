@@ -110,6 +110,25 @@ class ArmServer:
     def op_reach(self, pose) -> dict:
         return {"reach": self._check(np.asarray(pose, float))}
 
+    def op_snapshot(self) -> dict:
+        """Capture exact simulator + gripper-goal state for branching/forking rollouts."""
+        if not hasattr(self.sim, "snapshot"):
+            raise Refused("this simulator does not support snapshot")
+        return {
+            "sim": self.sim.snapshot(),
+            "grip_goal": float(self.robot.grip_goal),
+        }
+
+    def op_restore(self, snapshot: dict) -> dict:
+        """Restore a state captured by :meth:`op_snapshot`."""
+        if not hasattr(self.sim, "restore"):
+            raise Refused("this simulator does not support restore")
+        status = self.sim.restore(snapshot["sim"])
+        if "grip_goal" in snapshot:
+            self.robot.grip_goal = float(snapshot["grip_goal"])
+        return {"status": status, "proprio": self.sim.proprio(), "level": self.robot.level(),
+                "grip_goal": float(self.robot.grip_goal)}
+
     # -- motion ------------------------------------------------------------------------------------
     def _site_goal(self, tool_pose: np.ndarray) -> np.ndarray:
         """Grip site pose of a tool pose (both in the episode frame)."""

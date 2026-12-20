@@ -26,9 +26,6 @@ Seeing and measuring - no steps used:
 | `robot.measure(target)` | 3-D position, top, size and grasp angle of one object from the depth pictures; `target` is words, a Mask, `(cam, (x, y))`, a list of Masks of the same object in different cameras, or a Thing measured before | Thing |
 | `robot.to_world(cam, (x, y))` | the point seen at a pixel, from the depth picture; `z=` or `pair=(cam2, (x2, y2))` (section 4) | Spot |
 | `robot.to_pixel(xyz, cam)` | where a point appears in a camera's picture now, or None | (x, y) |
-| `robot.surface(cam, (x, y))` | local surface normal, `tilt_deg`, `flatness`, `stable_place`, and `approach_pitch`/`approach_yaw` at pixel `(x, y)` (e.g. `robot.surface('wrist', m.centroid)` before placing or gripping) | dict |
-| `robot.look_memory(pos, look_at=None, annotate=True)` | retrieve the real historical keyframe closest to `(pos, look_at)` with Set-of-Mark object tags, without moving the arm | dict |
-| `robot.bev_memory(annotate=True)` | render a fused Top-Down Bird's-Eye View map of the tabletop with metric grid and Set-of-Mark numbered object tags, without moving the arm | dict |
 
 Reading - no steps used:
 
@@ -40,7 +37,6 @@ Reading - no steps used:
 | `robot.depth(cam)` | the current depth picture (512, 512): metres along the camera's axis |
 | `robot.camera(cam)` | a camera's focal length, centre and pose now |
 | `robot.things` | every object measured so far (the latest measurement of each) |
-| `robot.recall(name=None)` | persistent 3D Spatial + Episodic Memory: tracked objects' 3D coords/status (`visible`/`occluded`/`moved`/`held`/`gone`) and completed grasps/placements |
 
 Results print as one line or a few, with problems first. Their fields can be used in code:
 

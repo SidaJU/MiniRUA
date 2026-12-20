@@ -227,6 +227,7 @@ class ArmHost:
             from ..vision.geo3d_client import Geo3DClient
             self.geo3d = Geo3DClient(geo3d_url)
         self._normals: dict[str, np.ndarray] = {}
+        self._memory_enabled: bool = False
         self.scene_memory = SceneMemory()
         self._depth_conf: dict[str, np.ndarray] = {}
         self._gs_scene_id = f"ep_{id(self)}"
@@ -636,11 +637,12 @@ class ArmHost:
                 else:
                     self.hold_gap = gap
         self.holding = holding
-        tcp_pos = self._tcp()[:3, 3]
-        if g <= 0.05 or (holding and not was_holding):
-            self.scene_memory.record_grasp(tcp_pos, int(self.session.step or 0), bool(holding))
-        elif was_holding and not holding:
-            self.scene_memory.record_release(tcp_pos, int(self.session.step or 0), True)
+        if self._memory_enabled:
+            tcp_pos = self._tcp()[:3, 3]
+            if g <= 0.05 or (holding and not was_holding):
+                self.scene_memory.record_grasp(tcp_pos, int(self.session.step or 0), bool(holding))
+            elif was_holding and not holding:
+                self.scene_memory.record_release(tcp_pos, int(self.session.step or 0), True)
         if self.scene is not None:  # what the fingers hold moves with the hand (measure looks for it there)
             if holding:
                 self.scene.grasped(self._tcp())
@@ -775,17 +777,18 @@ class ArmHost:
                     depth_arr = obs["depth"][cam]
                 views[cam] = DepthView(cam, image, depth_arr, camera, np.asarray(robot, bool),
                                        step=int(obs["step"]))
-                try:
-                    self.scene_memory.add_keyframe(
-                        cam, camera.pose, camera.fx, image, int(obs["step"]),
-                        depth=depth_arr, robot_mask=np.asarray(robot, bool),
-                    )
-                    self.scene_memory.update_visibility_from_depth(
-                        camera.pose, camera.fx, camera.fy, camera.cx, camera.cy,
-                        depth_arr, np.asarray(robot, bool), int(obs["step"]),
-                    )
-                except Exception:
-                    pass
+                if self._memory_enabled:
+                    try:
+                        self.scene_memory.add_keyframe(
+                            cam, camera.pose, camera.fx, image, int(obs["step"]),
+                            depth=depth_arr, robot_mask=np.asarray(robot, bool),
+                        )
+                        self.scene_memory.update_visibility_from_depth(
+                            camera.pose, camera.fx, camera.fy, camera.cx, camera.cy,
+                            depth_arr, np.asarray(robot, bool), int(obs["step"]),
+                        )
+                    except Exception:
+                        pass
             self._views = (step, views)
         return self._views[1]
 
@@ -803,21 +806,22 @@ class ArmHost:
 
     def _measure(self, target, *, cams="auto"):
         res = self._need_scene().measure(target, cams=cams)
-        try:
-            items = res if isinstance(res, (list, tuple)) else [res]
-            for it in items:
-                c = getattr(it, "center", None)
-                if c is not None and len(c) >= 3:
-                    lbl = getattr(it, "label", None) or (target if isinstance(target, str) else "object")
-                    self.scene_memory.observe_object(
-                        str(lbl),
-                        c,
-                        top_z=getattr(it, "top", None),
-                        size=getattr(it, "size", None),
-                        step=self.session.step,
-                    )
-        except Exception:
-            pass
+        if self._memory_enabled:
+            try:
+                items = res if isinstance(res, (list, tuple)) else [res]
+                for it in items:
+                    c = getattr(it, "center", None)
+                    if c is not None and len(c) >= 3:
+                        lbl = getattr(it, "label", None) or (target if isinstance(target, str) else "object")
+                        self.scene_memory.observe_object(
+                            str(lbl),
+                            c,
+                            top_z=getattr(it, "top", None),
+                            size=getattr(it, "size", None),
+                            step=self.session.step,
+                        )
+            except Exception:
+                pass
         return res
 
     def _to_world(self, cam, xy, *, z=None, pair=None):
@@ -841,8 +845,8 @@ class ArmHost:
         views = self.views()
         if cam not in self._normals:
             v = views[cam]
-            from ...services.geo3d_server import _compute_world_normals
-            self._normals[cam] = _compute_world_normals(
+            from ..vision.geo3d_client import compute_world_normals
+            self._normals[cam] = compute_world_normals(
                 v.depth, v.camera.pose, v.camera.fx, v.camera.fy, v.camera.cx, v.camera.cy
             )
         from ..vision.geo3d_client import summarize_surface
