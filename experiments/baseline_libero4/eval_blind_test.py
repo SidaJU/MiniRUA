@@ -11,29 +11,29 @@ Incremental JSONL saving & auto-resume: re-running skips already-completed (task
 from __future__ import annotations
 
 import argparse
+import atexit
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import os
 from pathlib import Path
 import sys
 import threading
 import time
 from typing import Any
 
-import httpx
-
-ROOT = Path("/pfs/slfan/SIDAZHU/MiniRUA")
-SCRIPT_DIR = ROOT / "experiments" / "baseline_libero4"
+ROOT = Path(os.environ.get("MINIRUA_ROOT", Path(__file__).resolve().parents[2]))
+SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from online_grpo_libero4 import load_lora_into_vllm, run_one_episode, set_gateway_config
+from online_grpo_libero4 import VLLMManager, run_one_episode, set_gateway_config
 
 SUITES = ("libero_spatial", "libero_object", "libero_goal", "libero_10")
 
 
 def parse_model_spec(raw: str) -> tuple[str, Path | None]:
-    """Parse 'label' (base model) or 'label=/path/to/lora_ckpt'."""
+    """Parse 'label' (base model) or 'label=/path/to/full_ckpt'."""
     if "=" in raw:
         label, path_str = raw.split("=", 1)
         return label.strip(), Path(path_str.strip())
@@ -121,7 +121,15 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--models", nargs="+", required=True, help="e.g. base step_0015=/path/to/ckpt step_0040=/path/to/ckpt")
+    ap.add_argument("--base-model-path", type=Path, default=ROOT / "work/models/Fast-RUA-4B-SFT")
     ap.add_argument("--vllm-url", default="http://127.0.0.1:18090")
+    ap.add_argument("--vllm-gpu", default="", help="If set, restart vLLM on this GPU for each full checkpoint.")
+    ap.add_argument("--vllm-port", type=int, default=18090)
+    ap.add_argument("--vllm-served-name", default="fast-rua-4b")
+    ap.add_argument("--vllm-max-model-len", type=int, default=65536)
+    ap.add_argument("--vllm-gpu-mem-util", type=float, default=0.75)
+    ap.add_argument("--vllm-max-new-tokens", type=int, default=2048)
+    ap.add_argument("--vllm-max-num-seqs", type=int, default=16)
     ap.add_argument("--gw-url", default="http://127.0.0.1:48720")
     ap.add_argument("--sam3-url", default="http://127.0.0.1:18310,http://127.0.0.1:18311")
     ap.add_argument("--seed-start", type=int, default=20)
@@ -146,115 +154,129 @@ def main() -> None:
         flush=True,
     )
 
-    prev_lora: str | None = None
+    vllm_mgr: VLLMManager | None = None
+    if str(args.vllm_gpu).strip():
+        vllm_mgr = VLLMManager(
+            serve_script=ROOT / "serving/serve_vllm.sh",
+            python_bin=str(ROOT / "work/envs/server/bin/python"),
+            gpu=str(args.vllm_gpu).strip(),
+            port=args.vllm_port,
+            served_name=args.vllm_served_name,
+            max_model_len=args.vllm_max_model_len,
+            gpu_mem_util=args.vllm_gpu_mem_util,
+            max_new_tokens=args.vllm_max_new_tokens,
+            max_num_seqs=args.vllm_max_num_seqs,
+            log_path=out_dir / "vllm.log",
+        )
+        atexit.register(vllm_mgr.stop)
+
     all_summaries: list[dict[str, Any]] = []
+    try:
+        for spec in args.models:
+            label, ckpt_path = parse_model_spec(spec)
+            target_path = args.base_model_path if ckpt_path is None else ckpt_path
+            model_dir = out_dir / label
+            ep_root = model_dir / "episodes"
+            gw_root = model_dir / "gw_records"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            jsonl_path = model_dir / "results.jsonl"
 
-    for spec in args.models:
-        label, lora_path = parse_model_spec(spec)
-        model_dir = out_dir / label
-        ep_root = model_dir / "episodes"
-        gw_root = model_dir / "gw_records"
-        model_dir.mkdir(parents=True, exist_ok=True)
-        jsonl_path = model_dir / "results.jsonl"
+            active_model = args.vllm_served_name
+            if vllm_mgr is not None:
+                vllm_mgr.reload(target_path, tag=label)
+            elif len(args.models) > 1:
+                print(
+                    f"[BlindTest WARN] --vllm-gpu not set; assuming external vLLM already serves {label} ({target_path})",
+                    flush=True,
+                )
 
-        # Load/unload LoRA adapter on shared vLLM
-        if lora_path is None:
-            if prev_lora:
-                with httpx.Client(trust_env=False, timeout=30.0) as client:
-                    client.post(f"{args.vllm_url}/v1/unload_lora_adapter", json={"lora_name": prev_lora})
-                prev_lora = None
-            active_model = "fast-rua-4b"
-        else:
-            lora_name = f"eval_{label}"
-            print(f"[BlindTest] Loading LoRA {lora_name} from {lora_path}...", flush=True)
-            load_lora_into_vllm(args.vllm_url, lora_name, lora_path, prev_name=prev_lora)
-            prev_lora = lora_name
-            active_model = lora_name
+            set_gateway_config(args.gw_url, model=active_model, temperature=0.0, records_dir=gw_root)
 
-        set_gateway_config(args.gw_url, model=active_model, temperature=0.0, records_dir=gw_root)
+            done_map = load_completed(jsonl_path)
+            pending = [(task, seed) for (task, seed) in all_pairs if (task, seed) not in done_map]
+            print(
+                f"\n========== [{label}] model={active_model} ({target_path}) | done={len(done_map)}/{len(all_pairs)} | pending={len(pending)} ==========",
+                flush=True,
+            )
 
-        done_map = load_completed(jsonl_path)
-        pending = [(task, seed) for (task, seed) in all_pairs if (task, seed) not in done_map]
-        print(
-            f"\n========== [{label}] model={active_model} | done={len(done_map)}/{len(all_pairs)} | pending={len(pending)} ==========",
-            flush=True,
-        )
+            t0 = time.monotonic()
+            write_lock = threading.Lock()
+            completed_now = 0
+            ok_now = sum(1 for r in done_map.values() if r.get("success"))
 
-        t0 = time.monotonic()
-        write_lock = threading.Lock()
-        completed_now = 0
-        ok_now = sum(1 for r in done_map.values() if r.get("success"))
+            if pending:
+                with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                    futs = {}
+                    for idx, (task, seed) in enumerate(pending):
+                        ep_tag = f"{label}_{task}_s{seed}"
+                        fut = pool.submit(
+                            run_one_episode,
+                            ROOT,
+                            harness_py,
+                            libero_py,
+                            mesa_dir,
+                            sam3_urls[idx % len(sam3_urls)],
+                            "",
+                            "sim",
+                            args.gw_url,
+                            active_model,
+                            task,
+                            seed,
+                            ep_tag,
+                            ep_root,
+                            args.max_turns,
+                            "none",
+                            0,
+                            True,
+                            args.max_tokens,
+                        )
+                        futs[fut] = (task, seed)
 
-        if pending:
-            with ThreadPoolExecutor(max_workers=args.workers) as pool:
-                futs = {}
-                for idx, (task, seed) in enumerate(pending):
-                    ep_tag = f"{label}_{task}_s{seed}"
-                    fut = pool.submit(
-                        run_one_episode,
-                        ROOT,
-                        harness_py,
-                        libero_py,
-                        mesa_dir,
-                        sam3_urls[idx % len(sam3_urls)],
-                        "",
-                        "sim",
-                        args.gw_url,
-                        active_model,
-                        task,
-                        seed,
-                        ep_tag,
-                        ep_root,
-                        args.max_turns,
-                        "none",
-                        0,
-                        True,
-                        args.max_tokens,
-                    )
-                    futs[fut] = (task, seed)
+                    with jsonl_path.open("a") as jf:
+                        for fut in as_completed(futs):
+                            res = fut.result()
+                            key = (str(res["task"]), int(res["seed"]))
+                            with write_lock:
+                                done_map[key] = res
+                                jf.write(json.dumps(res) + "\n")
+                                jf.flush()
+                                completed_now += 1
+                                if res.get("success"):
+                                    ok_now += 1
+                                if completed_now % 20 == 0 or completed_now == len(pending):
+                                    tot_done = len(done_map)
+                                    elapsed = time.monotonic() - t0
+                                    rate = completed_now / max(elapsed, 1e-6)
+                                    eta_min = (len(pending) - completed_now) / max(rate, 1e-6) / 60.0
+                                    print(
+                                        f"  [{label}] {tot_done}/{len(all_pairs)} | "
+                                        f"running_acc={ok_now}/{tot_done} ({ok_now/max(1,tot_done)*100:.1f}%) | "
+                                        f"elapsed={elapsed/60:.1f}m | eta={eta_min:.1f}m | "
+                                        f"last={res['task']}_s{res['seed']} succ={res['success']} end={res['end']} ({res['seconds']}s)",
+                                        flush=True,
+                                    )
 
-                with jsonl_path.open("a") as jf:
-                    for fut in as_completed(futs):
-                        res = fut.result()
-                        key = (str(res["task"]), int(res["seed"]))
-                        with write_lock:
-                            done_map[key] = res
-                            jf.write(json.dumps(res) + "\n")
-                            jf.flush()
-                            completed_now += 1
-                            if res.get("success"):
-                                ok_now += 1
-                            if completed_now % 20 == 0 or completed_now == len(pending):
-                                tot_done = len(done_map)
-                                elapsed = time.monotonic() - t0
-                                rate = completed_now / max(elapsed, 1e-6)
-                                eta_min = (len(pending) - completed_now) / max(rate, 1e-6) / 60.0
-                                print(
-                                    f"  [{label}] {tot_done}/{len(all_pairs)} | "
-                                    f"running_acc={ok_now}/{tot_done} ({ok_now/max(1,tot_done)*100:.1f}%) | "
-                                    f"elapsed={elapsed/60:.1f}m | eta={eta_min:.1f}m | "
-                                    f"last={res['task']}_s{res['seed']} succ={res['success']} end={res['end']} ({res['seconds']}s)",
-                                    flush=True,
-                                )
+            elapsed_s = time.monotonic() - t0
+            rows = list(done_map.values())
+            (model_dir / "summary.json").write_text(json.dumps(rows, indent=2) + "\n")
+            stats = summarize_model(label, rows, elapsed_s)
+            (model_dir / "suite_summary.json").write_text(json.dumps(stats, indent=2) + "\n")
+            all_summaries.append(stats)
+            write_comparison_md(out_dir, all_summaries, seeds)
 
-        elapsed_s = time.monotonic() - t0
-        rows = list(done_map.values())
-        (model_dir / "summary.json").write_text(json.dumps(rows, indent=2) + "\n")
-        stats = summarize_model(label, rows, elapsed_s)
-        (model_dir / "suite_summary.json").write_text(json.dumps(stats, indent=2) + "\n")
-        all_summaries.append(stats)
-        write_comparison_md(out_dir, all_summaries, seeds)
-
-        st = stats["suites"]
-        print(
-            f"[DONE {label}] {stats['acc']*100:.2f}% ({stats['ok']}/{stats['n']}) | "
-            f"spatial={st['libero_spatial']['ok']}/{st['libero_spatial']['n']} | "
-            f"object={st['libero_object']['ok']}/{st['libero_object']['n']} | "
-            f"goal={st['libero_goal']['ok']}/{st['libero_goal']['n']} | "
-            f"10={st['libero_10']['ok']}/{st['libero_10']['n']} | "
-            f"infra_err={stats['infra_errors']} | elapsed={elapsed_s/60:.1f}m",
-            flush=True,
-        )
+            st = stats["suites"]
+            print(
+                f"[DONE {label}] {stats['acc']*100:.2f}% ({stats['ok']}/{stats['n']}) | "
+                f"spatial={st['libero_spatial']['ok']}/{st['libero_spatial']['n']} | "
+                f"object={st['libero_object']['ok']}/{st['libero_object']['n']} | "
+                f"goal={st['libero_goal']['ok']}/{st['libero_goal']['n']} | "
+                f"10={st['libero_10']['ok']}/{st['libero_10']['n']} | "
+                f"infra_err={stats['infra_errors']} | elapsed={elapsed_s/60:.1f}m",
+                flush=True,
+            )
+    finally:
+        if vllm_mgr is not None:
+            vllm_mgr.stop()
 
     print(f"\n=== ALL BLIND TESTS COMPLETE -> {out_dir / 'comparison.md'} ===", flush=True)
 

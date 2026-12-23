@@ -1,22 +1,31 @@
-"""LIBERO 4-suite Official Baseline Online GRPO (2x A100-40GB default).
+"""LIBERO 4-suite Official Baseline Online GRPO (Full-Parameter FSDP ZeRO-2).
 
 Supports:
+- Full-parameter fine-tuning (no LoRA) with PyTorch native FSDP (SHARD_GRAD_OP) via torchrun
+  and single-process 1-GPU / 2-GPU fallback
+- Automatic Rank-0 vLLM restart between steps for full-weight synchronization
+- One-switch Fork-GRPO (--enable-fork)
 - --memory-mode none|dual|spatial|episodic
 - --mix-k2: 50% K=2 truncated window + 50% full history during RL training
-- Dual held-out validation on every eval step (all 10 LIBERO-10 tasks at seed 20 under both K=2 and full)
+- Held-out validation on every eval step
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import datetime
+import functools
 import io
 import json
 import math
 import os
 from pathlib import Path
 import random
+import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -34,116 +43,159 @@ from fork_utils import (
 import httpx
 import numpy as np
 from PIL import Image
-from safetensors.torch import load_file, save_file
 import torch
+import torch.distributed as dist
+from torch.distributed.fsdp import (
+    FullStateDictConfig,
+    FullyShardedDataParallel as FSDP,
+    MixedPrecision,
+    ShardingStrategy,
+    StateDictType,
+)
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
 
 
-TARGET_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+class VLLMManager:
+    """Rank-0 managed vLLM process for full-weight synchronization across RL steps."""
 
+    def __init__(
+        self,
+        *,
+        serve_script: Path,
+        python_bin: str,
+        gpu: str,
+        port: int,
+        served_name: str,
+        max_model_len: int,
+        gpu_mem_util: float,
+        max_new_tokens: int,
+        max_num_seqs: int,
+        log_path: Path,
+        host: str = "127.0.0.1",
+    ):
+        self.serve_script = serve_script
+        self.python_bin = python_bin
+        self.gpu = str(gpu).strip()
+        self.port = int(port)
+        self.served_name = served_name
+        self.max_model_len = int(max_model_len)
+        self.gpu_mem_util = float(gpu_mem_util)
+        self.max_new_tokens = int(max_new_tokens)
+        self.max_num_seqs = int(max_num_seqs)
+        self.log_path = log_path
+        self.host = host
+        self.proc: subprocess.Popen[Any] | None = None
+        self.log_fh: Any = None
+        self.current_model_path: Path | None = None
 
-class LoRALinear(nn.Module):
-    """Lightweight pure-PyTorch LoRA wrapper exporting standard PEFT safetensors."""
+    @property
+    def url(self) -> str:
+        return f"http://{self.host}:{self.port}"
 
-    def __init__(self, base: nn.Linear, rank: int = 16, alpha: int = 32):
-        super().__init__()
-        self.base = base
-        self.rank = rank
-        self.scaling = alpha / rank
-        self.lora_A = nn.Parameter(
-            torch.empty(rank, base.in_features, device=base.weight.device, dtype=torch.float32)
+    def start(self, model_path: Path, *, tag: str = "init", timeout_s: int = 360) -> None:
+        self.stop()
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_fh = self.log_path.open("a")
+        self.log_fh.write(
+            f"\n========== [VLLMManager] START tag={tag} model={model_path} "
+            f"gpu={self.gpu} port={self.port} max_model_len={self.max_model_len} ==========\n"
         )
-        self.lora_B = nn.Parameter(
-            torch.zeros(base.out_features, rank, device=base.weight.device, dtype=torch.float32)
+        self.log_fh.flush()
+
+        env = os.environ.copy()
+        env.update({
+            "MODEL_PATH": str(model_path),
+            "SERVED_NAME": self.served_name,
+            "CUDA_VISIBLE_DEVICES": self.gpu,
+            "TP_SIZE": "1",
+            "HOST": self.host,
+            "PORT": str(self.port),
+            "GPU_MEM_UTIL": str(self.gpu_mem_util),
+            "MAX_MODEL_LEN": str(self.max_model_len),
+            "MAX_NEW_TOKENS": str(self.max_new_tokens),
+            "MAX_NUM_SEQS": str(self.max_num_seqs),
+            "PYTHON_BIN": self.python_bin,
+            "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+            "HF_HUB_OFFLINE": "1",
+            "VLLM_NO_USAGE_STATS": "1",
+        })
+        cmd = [
+            "bash", str(self.serve_script),
+            "--attention-config", '{"backend":"TRITON_ATTN"}',
+            "--mm-encoder-attn-backend", "TORCH_SDPA",
+        ]
+        t0 = time.monotonic()
+        print(
+            f"[VLLMManager] Starting vLLM ({tag}) from {model_path} on GPU {self.gpu} "
+            f"(port={self.port}, max_model_len={self.max_model_len})...",
+            flush=True,
         )
-        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out = self.base(x)
-        # Keep LoRA master weights in fp32, but run matmul in x's dtype (bf16) to avoid fp32 activation OOM on long trajectories
-        delta = F.linear(F.linear(x, self.lora_A.to(x.dtype)), self.lora_B.to(x.dtype)) * self.scaling
-        return out + delta.to(out.dtype)
-
-
-def inject_lora(model: nn.Module, rank: int = 16, alpha: int = 32) -> list[str]:
-    """Freeze base model and inject LoRA into language_model linear layers."""
-    for p in model.parameters():
-        p.requires_grad_(False)
-
-    replaced: list[str] = []
-    targets: list[tuple[nn.Module, str, nn.Linear, str]] = []
-    for full_name, mod in model.named_modules():
-        if not full_name.startswith("model.language_model.layers."):
-            continue
-        leaf = full_name.rsplit(".", 1)[-1]
-        if leaf in TARGET_MODULES and isinstance(mod, nn.Linear):
-            parent_name = full_name.rsplit(".", 1)[0]
-            parent = model.get_submodule(parent_name)
-            targets.append((parent, leaf, mod, full_name))
-
-    for parent, leaf, mod, full_name in targets:
-        setattr(parent, leaf, LoRALinear(mod, rank=rank, alpha=alpha))
-        replaced.append(full_name)
-    return replaced
-
-
-def save_peft_lora(model: nn.Module, save_dir: Path, rank: int = 16, alpha: int = 32) -> None:
-    """Save LoRA weights in HuggingFace PEFT format compatible with vLLM."""
-    save_dir.mkdir(parents=True, exist_ok=True)
-    tensors: dict[str, torch.Tensor] = {}
-    for name, mod in model.named_modules():
-        if isinstance(mod, LoRALinear):
-            prefix = f"base_model.model.{name}"
-            tensors[f"{prefix}.lora_A.weight"] = mod.lora_A.detach().to("cpu", dtype=torch.bfloat16).contiguous()
-            tensors[f"{prefix}.lora_B.weight"] = mod.lora_B.detach().to("cpu", dtype=torch.bfloat16).contiguous()
-    save_file(tensors, str(save_dir / "adapter_model.safetensors"))
-    cfg = {
-        "peft_type": "LORA",
-        "task_type": "CAUSAL_LM",
-        "r": rank,
-        "lora_alpha": alpha,
-        "lora_dropout": 0.0,
-        "bias": "none",
-        "fan_in_fan_out": False,
-        "target_modules": list(TARGET_MODULES),
-        "base_model_name_or_path": "",
-    }
-    (save_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-
-
-def load_peft_lora(model: nn.Module, load_dir: Path) -> int:
-    """Load saved PEFT LoRA weights back into LoRALinear modules in-place."""
-    adapter_path = load_dir / "adapter_model.safetensors"
-    tensors = load_file(str(adapter_path), device="cpu")
-    loaded = 0
-    for name, mod in model.named_modules():
-        if isinstance(mod, LoRALinear):
-            prefix = f"base_model.model.{name}"
-            key_a = f"{prefix}.lora_A.weight"
-            key_b = f"{prefix}.lora_B.weight"
-            if key_a not in tensors or key_b not in tensors:
-                raise KeyError(f"Missing LoRA keys for {name} in {adapter_path}")
-            mod.lora_A.data.copy_(tensors[key_a].to(device=mod.lora_A.device, dtype=mod.lora_A.dtype))
-            mod.lora_B.data.copy_(tensors[key_b].to(device=mod.lora_B.device, dtype=mod.lora_B.dtype))
-            loaded += 1
-    if loaded == 0:
-        raise RuntimeError(f"Loaded 0 LoRA modules from {adapter_path}")
-    return loaded
-
-
-def load_lora_into_vllm(vllm_base: str, lora_name: str, lora_path: Path, prev_name: str | None = None) -> None:
-    """Hot-load new LoRA adapter into running vLLM server and unload previous one."""
-    with httpx.Client(trust_env=False, timeout=60.0) as client:
-        resp = client.post(
-            f"{vllm_base}/v1/load_lora_adapter",
-            json={"lora_name": lora_name, "lora_path": str(lora_path)},
+        self.proc = subprocess.Popen(
+            cmd,
+            env=env,
+            stdout=self.log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-        if resp.status_code != 200:
-            raise RuntimeError(f"vLLM load_lora_adapter failed ({resp.status_code}): {resp.text}")
-        if prev_name and prev_name != lora_name:
-            client.post(f"{vllm_base}/v1/unload_lora_adapter", json={"lora_name": prev_name})
+        health_url = f"{self.url}/health"
+        with httpx.Client(trust_env=False, timeout=2.0) as client:
+            for i in range(1, timeout_s + 1):
+                if self.proc.poll() is not None:
+                    rc = self.proc.returncode
+                    self.stop()
+                    raise RuntimeError(f"vLLM exited early (rc={rc}) during start(tag={tag}); check {self.log_path}")
+                try:
+                    if client.get(health_url).status_code == 200:
+                        self.current_model_path = Path(model_path)
+                        print(
+                            f"[VLLMManager] vLLM READY ({tag}) after {time.monotonic() - t0:.1f}s!",
+                            flush=True,
+                        )
+                        return
+                except Exception:
+                    pass
+                if i % 30 == 0:
+                    print(f"  [VLLMManager] waiting for vLLM ({tag})... {i}s", flush=True)
+                time.sleep(1.0)
+        self.stop()
+        raise TimeoutError(f"vLLM did not become healthy within {timeout_s}s (tag={tag}); check {self.log_path}")
+
+    def stop(self, *, wait_s: float = 20.0) -> None:
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + wait_s
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.5)
+            if proc.poll() is None:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=5.0)
+                except Exception:
+                    pass
+            # Brief pause for GPU VRAM & TCP port release
+            time.sleep(3.0)
+        if self.log_fh is not None:
+            try:
+                self.log_fh.close()
+            except Exception:
+                pass
+            self.log_fh = None
+
+    def reload(self, new_model_path: Path, *, tag: str = "reload", timeout_s: int = 360) -> None:
+        print(f"[VLLMManager] Reloading vLLM with new full weights ({tag}): {new_model_path}", flush=True)
+        self.start(new_model_path, tag=tag, timeout_s=timeout_s)
 
 
 def set_gateway_config(gw_base: str, *, model: str, temperature: float, records_dir: Path) -> None:
@@ -641,7 +693,10 @@ def _to_dev(obj: Any, dev: torch.device) -> Any:
 
 
 def shard_model_two_gpus(model: nn.Module) -> tuple[torch.device, torch.device]:
-    """Split Qwen3_5ForConditionalGeneration evenly across cuda:0 and cuda:1."""
+    """Split Qwen3_5ForConditionalGeneration across cuda:0 and cuda:1 (single-process fallback).
+
+    Keeps lm_head on cuda:0 alongside embed_tokens to preserve tie_word_embeddings=True.
+    """
     dev0 = torch.device("cuda:0")
     dev1 = torch.device("cuda:1")
     lm = model.model.language_model
@@ -661,14 +716,30 @@ def shard_model_two_gpus(model: nn.Module) -> tuple[torch.device, torch.device]:
             with_kwargs=True,
         )
     lm.norm.to(dev1)
-    model.lm_head.to(dev1)
+    model.lm_head.to(dev0)
 
     print(
-        f"[Trainer] Sharded model across 2 GPUs: visual + layers[0:{split}] on cuda:0, "
-        f"layers[{split}:{n_layers}] + norm + lm_head on cuda:1",
+        f"[Trainer] Sharded model across 2 GPUs: visual + embed + lm_head + layers[0:{split}] on cuda:0, "
+        f"layers[{split}:{n_layers}] + norm on cuda:1",
         flush=True,
     )
     return dev0, dev1
+
+
+class GRPOFullModel(nn.Module):
+    """FSDP-friendly wrapper computing chunked token-mean GRPO loss on assistant tokens."""
+
+    def __init__(self, model: nn.Module):
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self,
+        inputs: dict[str, torch.Tensor],
+        assistant_mask: torch.Tensor,
+        advantage: float,
+    ) -> tuple[torch.Tensor, int]:
+        return compute_trajectory_loss(self.model, inputs, assistant_mask, advantage, None)
 
 
 def compute_trajectory_loss(
@@ -676,10 +747,13 @@ def compute_trajectory_loss(
     inputs: dict[str, torch.Tensor],
     assistant_mask: torch.Tensor,
     advantage: float,
-    device: torch.device,
+    device: torch.device | None = None,
 ) -> tuple[torch.Tensor, int]:
     """Compute token-mean GRPO loss (-adv * logp) only on assistant tokens."""
-    in_dev = model.model.language_model.embed_tokens.weight.device
+    if device is not None:
+        in_dev = device
+    else:
+        in_dev = model.model.language_model.embed_tokens.weight.device
     model_inputs = {
         k: (v.to(in_dev) if isinstance(v, torch.Tensor) else v)
         for k, v in inputs.items()
@@ -710,8 +784,93 @@ def compute_trajectory_loss(
         logits_c = model.lm_head(h_c).float()
         total_nll = total_nll + F.cross_entropy(logits_c, l_c, reduction="sum")
 
-    loss = advantage * (total_nll / n_tok)
+    loss = float(advantage) * (total_nll / n_tok)
     return loss, n_tok
+
+
+def save_full_checkpoint(
+    *,
+    is_fsdp: bool,
+    rank: int,
+    model_or_fsdp: nn.Module,
+    raw_model: nn.Module,
+    processor: Any,
+    optimizer: torch.optim.Optimizer,
+    step_next: int,
+    ckpt_dir: Path,
+) -> None:
+    """Save full HuggingFace safetensors checkpoint (rank 0) and per-rank optimizer state."""
+    if rank == 0:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if is_fsdp:
+        cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(model_or_fsdp, StateDictType.FULL_STATE_DICT, cfg):
+            full_sd = model_or_fsdp.state_dict()
+        if rank == 0:
+            stripped_sd = {
+                (k[len("model."):] if k.startswith("model.") else k): v
+                for k, v in full_sd.items()
+            }
+            raw_model.save_pretrained(str(ckpt_dir), state_dict=stripped_sd, safe_serialization=True)
+            processor.save_pretrained(str(ckpt_dir))
+            del stripped_sd
+        del full_sd
+        dist.barrier()
+    else:
+        raw_model.save_pretrained(str(ckpt_dir), safe_serialization=True)
+        processor.save_pretrained(str(ckpt_dir))
+
+    torch.save({"step": step_next, "optimizer": optimizer.state_dict()}, ckpt_dir / f"optimizer_rank{rank}.pt")
+    if is_fsdp:
+        dist.barrier()
+
+
+def prune_old_checkpoints(
+    ckpt_root: Path,
+    *,
+    latest_step: int,
+    keep_last: int,
+    eval_every: int,
+    total_steps: int,
+) -> None:
+    """Prune stale optimizer files and old full checkpoints while preserving eval milestones."""
+    if not ckpt_root.exists():
+        return
+    step_dirs: list[tuple[int, Path]] = []
+    for p in ckpt_root.iterdir():
+        if p.is_dir() and p.name.startswith("step_"):
+            try:
+                s = int(p.name.split("_", 1)[1])
+            except ValueError:
+                continue
+            step_dirs.append((s, p))
+    step_dirs.sort(key=lambda x: x[0])
+
+    # Always remove stale optimizer_rank*.pt from non-latest checkpoints to save disk
+    for s, p in step_dirs:
+        if s < latest_step:
+            for opt_f in p.glob("optimizer*.pt"):
+                try:
+                    opt_f.unlink()
+                except OSError:
+                    pass
+
+    if keep_last <= 0 or len(step_dirs) <= keep_last:
+        return
+
+    keep_recent = {s for s, _ in step_dirs[-keep_last:]}
+    for s, p in step_dirs:
+        if s in keep_recent:
+            continue
+        if s == total_steps:
+            continue
+        if eval_every > 0 and s % eval_every == 0:
+            continue
+        try:
+            shutil.rmtree(p)
+            print(f"[Ckpt] Pruned old checkpoint: {p.name}", flush=True)
+        except OSError as exc:
+            print(f"[Ckpt WARN] Failed to prune {p.name}: {exc}", flush=True)
 
 
 class InitialStateSampling:
@@ -859,9 +1018,17 @@ def main() -> None:
     ap.add_argument("--max-turns", type=int, default=35)
     ap.add_argument("--max-tokens", type=int, default=2048)
     ap.add_argument("--max-seq-len", type=int, default=47104)
-    ap.add_argument("--lr", type=float, default=2e-5)
-    ap.add_argument("--lora-rank", type=int, default=16)
-    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--lr", type=float, default=5e-6)
+    ap.add_argument("--vllm-gpu", default="0")
+    ap.add_argument("--vllm-port", type=int, default=18090)
+    ap.add_argument("--vllm-served-name", default="fast-rua-4b")
+    ap.add_argument("--vllm-max-model-len", type=int, default=49152)
+    ap.add_argument("--vllm-gpu-mem-util", type=float, default=0.75)
+    ap.add_argument("--vllm-max-new-tokens", type=int, default=2048)
+    ap.add_argument("--vllm-max-num-seqs", type=int, default=16)
+    ap.add_argument("--fsdp-sharding", default="SHARD_GRAD_OP", choices=["SHARD_GRAD_OP", "FULL_SHARD"])
+    ap.add_argument("--keep-last-ckpts", type=int, default=2)
+    ap.add_argument("--use-8bit-adam", action="store_true", default=False)
     ap.add_argument("--rollout-workers", type=int, default=8)
     ap.add_argument("--eval-every", type=int, default=3)
     ap.add_argument("--seed", type=int, default=42)
@@ -891,43 +1058,151 @@ def main() -> None:
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
 
-    device = torch.device("cuda:0")
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    is_fsdp = world_size > 1
+    if is_fsdp:
+        dist.init_process_group(backend="nccl", timeout=datetime.timedelta(hours=2))
+        torch.cuda.set_device(local_rank)
+        device = torch.device(f"cuda:{local_rank}")
+    else:
+        device = torch.device("cuda:0")
+
     n_gpus = torch.cuda.device_count()
     gpu_names = ", ".join(torch.cuda.get_device_name(i) for i in range(n_gpus))
-    print(f"[Trainer] Loading {args.model_path} on {n_gpus} GPU(s): {gpu_names}...", flush=True)
+    if rank == 0:
+        print(
+            f"[Trainer] FULL-PARAMETER mode (is_fsdp={is_fsdp}, world_size={world_size}, "
+            f"sharding={args.fsdp_sharding}, 8bit_adam={args.use_8bit_adam}) | "
+            f"Loading {args.model_path} on {n_gpus} visible GPU(s): {gpu_names}...",
+            flush=True,
+        )
     processor = AutoProcessor.from_pretrained(str(args.model_path))
-    model = Qwen3_5ForConditionalGeneration.from_pretrained(
+    raw_model = Qwen3_5ForConditionalGeneration.from_pretrained(
         str(args.model_path), dtype=torch.bfloat16, attn_implementation="sdpa"
     )
-    if n_gpus >= 2:
-        device, _ = shard_model_two_gpus(model)
-    else:
-        model = model.to(device)
-    model.train()
-    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    for _p in raw_model.parameters():
+        _p.requires_grad_(True)
+    raw_model.train()
+    raw_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
-    replaced = inject_lora(model, rank=args.lora_rank, alpha=args.lora_alpha)
-    trainable = [p for p in model.parameters() if p.requires_grad]
+    metrics_path_pre = args.run_dir / "metrics.jsonl"
+    history_pre: list[dict[str, Any]] = []
+    start_step_pre = 0
+    resume_ckpt_pre: Path | None = None
+    if rank == 0 and args.resume and metrics_path_pre.exists():
+        for line in metrics_path_pre.read_text().splitlines():
+            line = line.strip()
+            if line:
+                history_pre.append(json.loads(line))
+        train_rows = [r for r in history_pre if int(r.get("train_n", 0)) > 0]
+        if train_rows:
+            cand_step = int(train_rows[-1]["step"]) + 1
+            cand_dir = args.run_dir / "ckpt" / f"step_{cand_step:04d}"
+            if (cand_dir / "config.json").exists():
+                start_step_pre = cand_step
+                resume_ckpt_pre = cand_dir
+    if is_fsdp:
+        meta = [start_step_pre, str(resume_ckpt_pre) if resume_ckpt_pre else ""]
+        dist.broadcast_object_list(meta, src=0)
+        start_step_pre = int(meta[0])
+        resume_ckpt_pre = Path(meta[1]) if meta[1] else None
+
+    if resume_ckpt_pre is not None:
+        if rank == 0:
+            print(f"[Trainer] Loading resumed full weights from {resume_ckpt_pre}...", flush=True)
+        del raw_model
+        raw_model = Qwen3_5ForConditionalGeneration.from_pretrained(
+            str(resume_ckpt_pre), dtype=torch.bfloat16, attn_implementation="sdpa"
+        )
+        for _p in raw_model.parameters():
+            _p.requires_grad_(True)
+        raw_model.train()
+        raw_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    if is_fsdp:
+        wrap_cls: set[type[nn.Module]] = set()
+        for mod in raw_model.modules():
+            cname = type(mod).__name__
+            if cname in ("Qwen3_5DecoderLayer", "Qwen3_5VisionBlock", "Qwen3_5TextDecoderLayer"):
+                wrap_cls.add(type(mod))
+        auto_wrap = (
+            functools.partial(transformer_auto_wrap_policy, transformer_layer_cls=wrap_cls)
+            if wrap_cls else None
+        )
+        shard_strategy = (
+            ShardingStrategy.FULL_SHARD if args.fsdp_sharding == "FULL_SHARD" else ShardingStrategy.SHARD_GRAD_OP
+        )
+        mp = MixedPrecision(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32,
+            buffer_dtype=torch.bfloat16,
+        )
+        wrapped = GRPOFullModel(raw_model)
+        model_or_fsdp: nn.Module = FSDP(
+            wrapped,
+            sharding_strategy=shard_strategy,
+            mixed_precision=mp,
+            auto_wrap_policy=auto_wrap,
+            device_id=device,
+            use_orig_params=True,
+        )
+        trainable = [p for p in model_or_fsdp.parameters() if p.requires_grad]
+    else:
+        if n_gpus >= 2:
+            device, _ = shard_model_two_gpus(raw_model)
+        else:
+            raw_model = raw_model.to(device)
+        model_or_fsdp = GRPOFullModel(raw_model)
+        trainable = [p for p in raw_model.parameters() if p.requires_grad]
+
     n_train = sum(p.numel() for p in trainable)
-    n_total = sum(p.numel() for p in model.parameters())
-    print(
-        f"[Trainer] Injected LoRA into {len(replaced)} layers: {n_train:,}/{n_total:,} trainable params "
-        f"({100.0 * n_train / n_total:.2f}%) | memory_mode={args.memory_mode} | mix_k2={args.mix_k2}",
-        flush=True,
-    )
-    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0)
+    if rank == 0:
+        print(
+            f"[Trainer] Full trainable params (local shard={is_fsdp}): {n_train:,} | "
+            f"lr={args.lr} | memory_mode={args.memory_mode} | mix_k2={args.mix_k2}",
+            flush=True,
+        )
+    if args.use_8bit_adam:
+        import bitsandbytes as bnb
+        optimizer: torch.optim.Optimizer = bnb.optim.AdamW8bit(trainable, lr=args.lr, weight_decay=0.0)
+    else:
+        optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0)
+
+    if resume_ckpt_pre is not None:
+        opt_path = resume_ckpt_pre / f"optimizer_rank{rank}.pt"
+        if opt_path.exists():
+            opt_state = torch.load(opt_path, map_location="cpu")
+            optimizer.load_state_dict(opt_state["optimizer"])
+            if rank == 0:
+                print(f"[Trainer] Restored optimizer state from {opt_path.name}", flush=True)
 
     sam3_urls = [u.strip() for u in str(args.sam3_url).split(",") if u.strip()]
     if not sam3_urls:
         sam3_urls = [args.sam3_url]
-    print(f"[Trainer] Using {len(sam3_urls)} SAM3 instance(s): {sam3_urls}", flush=True)
+    if rank == 0:
+        print(f"[Trainer] Using {len(sam3_urls)} SAM3 instance(s): {sam3_urls}", flush=True)
 
-    init_test_dir = args.run_dir / "ckpt" / "_init_test"
-    save_peft_lora(model, init_test_dir, rank=args.lora_rank, alpha=args.lora_alpha)
-    load_lora_into_vllm(args.vllm_url, "_init_test", init_test_dir)
-    with httpx.Client(trust_env=False, timeout=30.0) as _c:
-        _c.post(f"{args.vllm_url}/v1/unload_lora_adapter", json={"lora_name": "_init_test"})
-    print("[Trainer] vLLM runtime LoRA hot-loading self-test PASSED!", flush=True)
+    vllm_mgr: VLLMManager | None = None
+    if rank == 0:
+        vllm_mgr = VLLMManager(
+            serve_script=root / "serving" / "serve_vllm.sh",
+            python_bin=str(root / "work" / "envs" / "server" / "bin" / "python"),
+            gpu=args.vllm_gpu,
+            port=args.vllm_port,
+            served_name=args.vllm_served_name,
+            max_model_len=args.vllm_max_model_len,
+            gpu_mem_util=args.vllm_gpu_mem_util,
+            max_new_tokens=args.vllm_max_new_tokens,
+            max_num_seqs=args.vllm_max_num_seqs,
+            log_path=args.run_dir / "vllm.log",
+        )
+        atexit.register(vllm_mgr.stop)
+        init_serve_path = resume_ckpt_pre if resume_ckpt_pre is not None else args.model_path
+        vllm_mgr.start(init_serve_path, tag=f"step_{start_step_pre:04d}")
+    if is_fsdp:
+        dist.barrier()
 
     # Train pool: official LEARN_SEEDS = 0..9 across configured suites (default: 4 suites x 10 tasks x 10 seeds = 400 states)
     suites = [s.strip() for s in str(args.suites).split(",") if s.strip()]
@@ -965,156 +1240,169 @@ def main() -> None:
             f"fork_on_sparse={args.fork_on_sparse}, fork_dense_reward={args.fork_dense_reward}",
             flush=True,
         )
-    history: list[dict[str, Any]] = []
-    active_model = "fast-rua-4b"
-    prev_lora_name: str | None = None
-    start_step = 0
-
-    if args.resume and metrics_path.exists():
-        fork_tracker.load_if_exists()
-        for line in metrics_path.read_text().splitlines():
-            line = line.strip()
-            if line:
-                history.append(json.loads(line))
-        train_rows = [r for r in history if int(r.get("train_n", 0)) > 0]
-        if train_rows:
-            start_step = int(train_rows[-1]["step"]) + 1
-            resume_ckpt = args.run_dir / "ckpt" / f"step_{start_step:04d}"
-            n_loaded = load_peft_lora(model, resume_ckpt)
-            opt_state = torch.load(resume_ckpt / "optimizer.pt", map_location="cpu")
-            optimizer.load_state_dict(opt_state["optimizer"])
-            lora_name = f"lora_step_{start_step:04d}"
-            load_lora_into_vllm(args.vllm_url, lora_name, resume_ckpt)
-            active_model = lora_name
-            prev_lora_name = lora_name
-            sampler.rng = random.Random(args.seed + start_step * 997)
-            print(
-                f"[Trainer] RESUMED from step_{start_step:04d} "
-                f"({n_loaded} LoRA modules loaded, policy={active_model})",
-                flush=True,
-            )
+    history: list[dict[str, Any]] = list(history_pre)
+    active_model = args.vllm_served_name
+    start_step = start_step_pre
+    if start_step > 0:
+        if rank == 0:
+            fork_tracker.load_if_exists()
+        sampler.rng = random.Random(args.seed + start_step * 997)
+        if rank == 0:
+            print(f"[Trainer] RESUMED full-parameter run from step_{start_step:04d} (policy={active_model})", flush=True)
 
     for step in range(start_step, args.steps):
         t_step = time.monotonic()
         step_tag = f"step_{step:04d}"
-        print(f"\n========== {step_tag} (policy={active_model}) ==========", flush=True)
-
-        # 1. Held-out Validation (greedy temperature=0.0)
         val_metrics: dict[str, Any] = {}
-        if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps - 1):
-            eval_dir = args.run_dir / "eval" / step_tag
-            eval_gw = eval_dir / "gw_records"
-            eval_eps = eval_dir / "episodes"
-            set_gateway_config(args.gw_url, model=active_model, temperature=0.0, records_dir=eval_gw)
-            eval_results: list[dict[str, Any]] = []
-            with ThreadPoolExecutor(max_workers=args.rollout_workers) as pool:
-                futs = []
-                for idx, (task, seed, h_turns) in enumerate(eval_all):
-                    w_tag = "k2" if h_turns > 0 else "full"
-                    futs.append(pool.submit(
-                        run_one_episode, root, harness_py, libero_py, mesa_dir,
-                        sam3_urls[idx % len(sam3_urls)], args.geo3d_url, args.depth_source, args.gw_url, active_model,
-                        task, seed, f"val_{idx:02d}_{w_tag}_{task}_s{seed}", eval_eps, args.max_turns,
-                        args.memory_mode, h_turns, (h_turns == 0), args.max_tokens,
-                    ))
-                for fut in as_completed(futs):
-                    eval_results.append(fut.result())
-
-            k2_res = [r for r in eval_results if r.get("history_turns", 0) > 0]
-            full_res = [r for r in eval_results if r.get("history_turns", 0) == 0]
-            k2_ok = sum(1 for r in k2_res if r["success"])
-            full_ok = sum(1 for r in full_res if r["success"])
-            val_ok = k2_ok + full_ok
-            val_n = len(eval_results)
-            val_metrics = {
-                "val_k2_success": k2_ok / max(1, len(k2_res)),
-                "val_k2_ok": k2_ok,
-                "val_k2_n": len(k2_res),
-                "val_full_success": full_ok / max(1, len(full_res)),
-                "val_full_ok": full_ok,
-                "val_full_n": len(full_res),
-                "val_success": val_ok / max(1, val_n),
-                "val_ok": val_ok,
-                "val_n": val_n,
-                "val_avg_turns": float(np.mean([r["turns"] for r in eval_results])),
-            }
-            (eval_dir / "summary.json").write_text(json.dumps(eval_results, indent=2) + "\n")
-            print(
-                f"[Val {step_tag}] K=2={k2_ok}/{len(k2_res)} ({val_metrics['val_k2_success']:.1%}) | "
-                f"full={full_ok}/{len(full_res)} ({val_metrics['val_full_success']:.1%}) | "
-                f"combined={val_ok}/{val_n} ({val_metrics['val_success']:.1%})",
-                flush=True,
-            )
-
-        # 2. Online Rollout with DAPO filter_groups refilling + InitialStateSampling
-        roll_dir = args.run_dir / "rollouts" / step_tag
-        roll_gw = roll_dir / "gw_records"
-        roll_eps = roll_dir / "episodes"
-        set_gateway_config(args.gw_url, model=active_model, temperature=0.7, records_dir=roll_gw)
-
-        all_eps: list[dict[str, Any]] = []
-        valid_groups_data: list[tuple[tuple[str, int, str], list[dict[str, Any]], np.ndarray, int, str | None]] = []
-        used_keys_this_step: set[tuple[str, int, str]] = set()
-        step_snap_files: list[str] = []
-        gen_batches = 0
+        valid_groups = 0
         total_gen_groups = 0
-        if args.enable_fork:
-            fork_tracker.start_step(step)
+        gen_batches = 0
+        train_ok = 0
+        train_n = 0
+        avg_turns = 0.0
+        fork_step_stats: dict[str, Any] = {
+            "triggers": 0, "valid": 0, "rescued": 0,
+            "forward": 0, "forward_valid": 0, "seconds": 0.0, "by_category": {},
+        }
+        traj_specs: list[tuple[str, float, int, str | None]] = []
+        if rank == 0:
+            print(f"\n========== {step_tag} (policy={active_model}) ==========", flush=True)
 
-        for gen_batch in range(args.max_gen_batches):
-            if len(valid_groups_data) >= args.target_valid_groups:
-                break
-            gen_batches += 1
-            batch_specs: list[tuple[int, str, int, int, bool, str]] = []
-            for g_idx in range(args.groups_per_step):
-                use_k2 = args.mix_k2 and (g_idx % 2 == 0)
-                h_turns = 2 if use_k2 else 0
-                keep_start = not use_k2
-                w_tag = "k2" if use_k2 else "full"
-                task, seed = sampler.draw_candidate(train_pool, w_tag, used_keys_this_step)
-                used_keys_this_step.add((task, seed, w_tag))
-                batch_specs.append((g_idx, task, seed, h_turns, keep_start, w_tag))
+        if rank == 0:
+            # 1. Held-out Validation (greedy temperature=0.0)
+            val_metrics = {}
+            if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps - 1):
+                eval_dir = args.run_dir / "eval" / step_tag
+                eval_gw = eval_dir / "gw_records"
+                eval_eps = eval_dir / "episodes"
+                set_gateway_config(args.gw_url, model=active_model, temperature=0.0, records_dir=eval_gw)
+                eval_results: list[dict[str, Any]] = []
+                with ThreadPoolExecutor(max_workers=args.rollout_workers) as pool:
+                    futs = []
+                    for idx, (task, seed, h_turns) in enumerate(eval_all):
+                        w_tag = "k2" if h_turns > 0 else "full"
+                        futs.append(pool.submit(
+                            run_one_episode, root, harness_py, libero_py, mesa_dir,
+                            sam3_urls[idx % len(sam3_urls)], args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                            task, seed, f"val_{idx:02d}_{w_tag}_{task}_s{seed}", eval_eps, args.max_turns,
+                            args.memory_mode, h_turns, (h_turns == 0), args.max_tokens,
+                        ))
+                    for fut in as_completed(futs):
+                        eval_results.append(fut.result())
 
-            batch_groups: list[list[dict[str, Any]]] = [[] for _ in range(args.groups_per_step)]
-            with ThreadPoolExecutor(max_workers=args.rollout_workers) as pool:
-                fut_to_g = {}
-                for g_idx, task, seed, h_turns, keep_start, w_tag in batch_specs:
-                    for m_idx in range(args.group_size):
-                        ep_tag = f"b{gen_batch}_g{g_idx}_{w_tag}_m{m_idx}_{task}_s{seed}"
-                        sam_u = sam3_urls[(g_idx * args.group_size + m_idx) % len(sam3_urls)]
-                        if args.enable_fork:
-                            fut = pool.submit(
-                                run_fork_root_episode, root, harness_py, libero_py, mesa_dir,
-                                sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
-                                task, seed, ep_tag, roll_eps, args.max_turns,
-                                args.memory_mode, h_turns, keep_start, args.max_tokens,
-                                args.fork_min_rem, 0.7,
-                            )
-                        else:
-                            fut = pool.submit(
-                                run_one_episode, root, harness_py, libero_py, mesa_dir,
-                                sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
-                                task, seed, ep_tag, roll_eps, args.max_turns,
-                                args.memory_mode, h_turns, keep_start, args.max_tokens,
-                            )
-                        fut_to_g[fut] = g_idx
-                for fut in as_completed(fut_to_g):
-                    batch_groups[fut_to_g[fut]].append(fut.result())
+                k2_res = [r for r in eval_results if r.get("history_turns", 0) > 0]
+                full_res = [r for r in eval_results if r.get("history_turns", 0) == 0]
+                k2_ok = sum(1 for r in k2_res if r["success"])
+                full_ok = sum(1 for r in full_res if r["success"])
+                val_ok = k2_ok + full_ok
+                val_n = len(eval_results)
+                val_metrics = {
+                    "val_k2_success": k2_ok / max(1, len(k2_res)),
+                    "val_k2_ok": k2_ok,
+                    "val_k2_n": len(k2_res),
+                    "val_full_success": full_ok / max(1, len(full_res)),
+                    "val_full_ok": full_ok,
+                    "val_full_n": len(full_res),
+                    "val_success": val_ok / max(1, val_n),
+                    "val_ok": val_ok,
+                    "val_n": val_n,
+                    "val_avg_turns": float(np.mean([r["turns"] for r in eval_results])),
+                }
+                (eval_dir / "summary.json").write_text(json.dumps(eval_results, indent=2) + "\n")
+                print(
+                    f"[Val {step_tag}] K=2={k2_ok}/{len(k2_res)} ({val_metrics['val_k2_success']:.1%}) | "
+                    f"full={full_ok}/{len(full_res)} ({val_metrics['val_full_success']:.1%}) | "
+                    f"combined={val_ok}/{val_n} ({val_metrics['val_success']:.1%})",
+                    flush=True,
+                )
 
-            for (g_idx, task, seed, h_turns, keep_start, w_tag), g in zip(batch_specs, batch_groups):
-                total_gen_groups += 1
-                all_eps.extend(g)
-                if args.enable_fork:
-                    for r in g:
-                        sf = r.get("snap_file")
-                        if sf:
-                            step_snap_files.append(str(sf))
-                # Filter out infrastructure failures so timeouts/400s are not treated as 0.0 physics failures
-                clean_g = [r for r in g if r.get("end") not in ("timeout", "gateway_error")]
-                infra_drop = len(g) - len(clean_g)
-                key = (task, seed, w_tag)
-                if len(clean_g) < max(2, len(g) // 2):
-                    status_str = f"DROPPED_INFRA (clean={len(clean_g)}/{len(g)}, infra_drop={infra_drop})"
+            # 2. Online Rollout with DAPO filter_groups refilling + InitialStateSampling
+            roll_dir = args.run_dir / "rollouts" / step_tag
+            roll_gw = roll_dir / "gw_records"
+            roll_eps = roll_dir / "episodes"
+            set_gateway_config(args.gw_url, model=active_model, temperature=0.7, records_dir=roll_gw)
+
+            all_eps: list[dict[str, Any]] = []
+            valid_groups_data: list[tuple[tuple[str, int, str], list[dict[str, Any]], np.ndarray, int, str | None]] = []
+            used_keys_this_step: set[tuple[str, int, str]] = set()
+            step_snap_files: list[str] = []
+            gen_batches = 0
+            total_gen_groups = 0
+            if args.enable_fork:
+                fork_tracker.start_step(step)
+
+            for gen_batch in range(args.max_gen_batches):
+                if len(valid_groups_data) >= args.target_valid_groups:
+                    break
+                gen_batches += 1
+                batch_specs: list[tuple[int, str, int, int, bool, str]] = []
+                for g_idx in range(args.groups_per_step):
+                    use_k2 = args.mix_k2 and (g_idx % 2 == 0)
+                    h_turns = 2 if use_k2 else 0
+                    keep_start = not use_k2
+                    w_tag = "k2" if use_k2 else "full"
+                    task, seed = sampler.draw_candidate(train_pool, w_tag, used_keys_this_step)
+                    used_keys_this_step.add((task, seed, w_tag))
+                    batch_specs.append((g_idx, task, seed, h_turns, keep_start, w_tag))
+
+                batch_groups: list[list[dict[str, Any]]] = [[] for _ in range(args.groups_per_step)]
+                with ThreadPoolExecutor(max_workers=args.rollout_workers) as pool:
+                    fut_to_g = {}
+                    for g_idx, task, seed, h_turns, keep_start, w_tag in batch_specs:
+                        for m_idx in range(args.group_size):
+                            ep_tag = f"b{gen_batch}_g{g_idx}_{w_tag}_m{m_idx}_{task}_s{seed}"
+                            sam_u = sam3_urls[(g_idx * args.group_size + m_idx) % len(sam3_urls)]
+                            if args.enable_fork:
+                                fut = pool.submit(
+                                    run_fork_root_episode, root, harness_py, libero_py, mesa_dir,
+                                    sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                                    task, seed, ep_tag, roll_eps, args.max_turns,
+                                    args.memory_mode, h_turns, keep_start, args.max_tokens,
+                                    args.fork_min_rem, 0.7,
+                                )
+                            else:
+                                fut = pool.submit(
+                                    run_one_episode, root, harness_py, libero_py, mesa_dir,
+                                    sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                                    task, seed, ep_tag, roll_eps, args.max_turns,
+                                    args.memory_mode, h_turns, keep_start, args.max_tokens,
+                                )
+                            fut_to_g[fut] = g_idx
+                    for fut in as_completed(fut_to_g):
+                        batch_groups[fut_to_g[fut]].append(fut.result())
+
+                for (g_idx, task, seed, h_turns, keep_start, w_tag), g in zip(batch_specs, batch_groups):
+                    total_gen_groups += 1
+                    all_eps.extend(g)
+                    if args.enable_fork:
+                        for r in g:
+                            sf = r.get("snap_file")
+                            if sf:
+                                step_snap_files.append(str(sf))
+                    # Filter out infrastructure failures so timeouts/400s are not treated as 0.0 physics failures
+                    clean_g = [r for r in g if r.get("end") not in ("timeout", "gateway_error")]
+                    infra_drop = len(g) - len(clean_g)
+                    key = (task, seed, w_tag)
+                    if len(clean_g) < max(2, len(g) // 2):
+                        status_str = f"DROPPED_INFRA (clean={len(clean_g)}/{len(g)}, infra_drop={infra_drop})"
+                        print(
+                            f"[DAPO] Step {step} batch {gen_batch}: {w_tag} {task}_s{seed} -> {status_str} | "
+                            f"valid={len(valid_groups_data)}/{args.target_valid_groups} "
+                            f"(total_gen_groups={total_gen_groups}, downweighted={sampler.downweighted_count}, "
+                            f"skipped={sampler.skipped_total})",
+                            flush=True,
+                        )
+                        continue
+
+                    rewards = np.array([1.0 if r["success"] else 0.0 for r in clean_g], dtype=np.float32)
+                    sampler.observe(key, rewards)
+                    root_ok = int(rewards.sum())
+                    std = float(np.std(rewards))
+                    if std >= 1e-6:
+                        valid_groups_data.append((key, clean_g, rewards, 0, None))
+                        status_str = f"KEPT (ok={root_ok}/{len(rewards)}, infra_drop={infra_drop})"
+                    else:
+                        status_str = f"FILTERED (ok={root_ok}/{len(rewards)}, infra_drop={infra_drop})"
                     print(
                         f"[DAPO] Step {step} batch {gen_batch}: {w_tag} {task}_s{seed} -> {status_str} | "
                         f"valid={len(valid_groups_data)}/{args.target_valid_groups} "
@@ -1122,160 +1410,149 @@ def main() -> None:
                         f"skipped={sampler.skipped_total})",
                         flush=True,
                     )
-                    continue
 
-                rewards = np.array([1.0 if r["success"] else 0.0 for r in clean_g], dtype=np.float32)
-                sampler.observe(key, rewards)
-                root_ok = int(rewards.sum())
-                std = float(np.std(rewards))
-                if std >= 1e-6:
-                    valid_groups_data.append((key, clean_g, rewards, 0, None))
-                    status_str = f"KEPT (ok={root_ok}/{len(rewards)}, infra_drop={infra_drop})"
-                else:
-                    status_str = f"FILTERED (ok={root_ok}/{len(rewards)}, infra_drop={infra_drop})"
-                print(
-                    f"[DAPO] Step {step} batch {gen_batch}: {w_tag} {task}_s{seed} -> {status_str} | "
-                    f"valid={len(valid_groups_data)}/{args.target_valid_groups} "
-                    f"(total_gen_groups={total_gen_groups}, downweighted={sampler.downweighted_count}, "
-                    f"skipped={sampler.skipped_total})",
-                    flush=True,
-                )
+                    if not args.enable_fork:
+                        continue
 
-                if not args.enable_fork:
-                    continue
+                    horizon = max((int(r.get("horizon") or 520) for r in clean_g), default=520)
+                    fork_cands: list[dict[str, Any]] = []
+                    if root_ok == 0:
+                        strat = "both" if args.fork_strategy in ("auto", "rescue_only") else args.fork_strategy
+                        fork_cands = select_fork_candidates_from_meta(
+                            clean_g,
+                            horizon=horizon,
+                            min_remaining_steps=args.fork_min_rem,
+                            fork_strategy=strat,
+                            base_temp=0.7,
+                            fork_temp=args.fork_temp,
+                        )[:2]
+                    elif (
+                        0 < root_ok <= max(1, len(rewards) // 4)
+                        and args.fork_on_sparse
+                        and args.fork_strategy != "rescue_only"
+                        and len(valid_groups_data) < args.target_valid_groups
+                    ):
+                        fork_cands = select_fork_candidates_from_meta(
+                            clean_g,
+                            horizon=horizon,
+                            min_remaining_steps=args.fork_min_rem,
+                            fork_strategy="milestone",
+                            base_temp=0.7,
+                            fork_temp=args.fork_temp,
+                        )[:1]
 
-                horizon = max((int(r.get("horizon") or 520) for r in clean_g), default=520)
-                fork_cands: list[dict[str, Any]] = []
-                if root_ok == 0:
-                    strat = "both" if args.fork_strategy in ("auto", "rescue_only") else args.fork_strategy
-                    fork_cands = select_fork_candidates_from_meta(
-                        clean_g,
-                        horizon=horizon,
-                        min_remaining_steps=args.fork_min_rem,
-                        fork_strategy=strat,
-                        base_temp=0.7,
-                        fork_temp=args.fork_temp,
-                    )[:2]
-                elif (
-                    0 < root_ok <= max(1, len(rewards) // 4)
-                    and args.fork_on_sparse
-                    and args.fork_strategy != "rescue_only"
-                    and len(valid_groups_data) < args.target_valid_groups
-                ):
-                    fork_cands = select_fork_candidates_from_meta(
-                        clean_g,
-                        horizon=horizon,
-                        min_remaining_steps=args.fork_min_rem,
-                        fork_strategy="milestone",
-                        base_temp=0.7,
-                        fork_temp=args.fork_temp,
-                    )[:1]
-
-                for c_idx, cand in enumerate(fork_cands):
-                    tf0 = time.monotonic()
-                    fork_g: list[dict[str, Any]] = []
-                    with ThreadPoolExecutor(max_workers=args.rollout_workers) as fpool:
-                        ffuts = []
-                        for fm_idx in range(eff_fork_k):
-                            f_tag = f"b{gen_batch}_g{g_idx}_{w_tag}_fk{c_idx}_{cand['kind'][0]}_m{fm_idx}_{task}_s{seed}"
-                            sam_u = sam3_urls[(g_idx * eff_fork_k + fm_idx) % len(sam3_urls)]
-                            ffuts.append(fpool.submit(
-                                run_fork_branch_episode, root, harness_py, libero_py, mesa_dir,
-                                sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
-                                task, seed, f_tag, roll_eps, args.max_turns,
-                                cand["snap_file"], cand["snap_key"], float(cand["temperature"]),
-                                args.memory_mode, h_turns, keep_start, args.max_tokens, args.fork_min_rem,
-                            ))
-                        for ff in as_completed(ffuts):
-                            fork_g.append(ff.result())
-                    dt_fork = time.monotonic() - tf0
-                    all_eps.extend(fork_g)
-                    f_clean = [r for r in fork_g if r.get("end") not in ("timeout", "gateway_error")]
-                    f_ok = sum(1 for r in f_clean if r["success"])
-                    if len(f_clean) >= max(2, len(fork_g) // 2):
-                        if args.fork_dense_reward:
-                            f_rew = np.array(
-                                compute_efficiency_rewards(f_clean, horizon=horizon, fork_step=int(cand["step"])),
-                                dtype=np.float32,
-                            )
+                    for c_idx, cand in enumerate(fork_cands):
+                        tf0 = time.monotonic()
+                        fork_g: list[dict[str, Any]] = []
+                        with ThreadPoolExecutor(max_workers=args.rollout_workers) as fpool:
+                            ffuts = []
+                            for fm_idx in range(eff_fork_k):
+                                f_tag = f"b{gen_batch}_g{g_idx}_{w_tag}_fk{c_idx}_{cand['kind'][0]}_m{fm_idx}_{task}_s{seed}"
+                                sam_u = sam3_urls[(g_idx * eff_fork_k + fm_idx) % len(sam3_urls)]
+                                ffuts.append(fpool.submit(
+                                    run_fork_branch_episode, root, harness_py, libero_py, mesa_dir,
+                                    sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                                    task, seed, f_tag, roll_eps, args.max_turns,
+                                    cand["snap_file"], cand["snap_key"], float(cand["temperature"]),
+                                    args.memory_mode, h_turns, keep_start, args.max_tokens, args.fork_min_rem,
+                                ))
+                            for ff in as_completed(ffuts):
+                                fork_g.append(ff.result())
+                        dt_fork = time.monotonic() - tf0
+                        all_eps.extend(fork_g)
+                        f_clean = [r for r in fork_g if r.get("end") not in ("timeout", "gateway_error")]
+                        f_ok = sum(1 for r in f_clean if r["success"])
+                        if len(f_clean) >= max(2, len(fork_g) // 2):
+                            if args.fork_dense_reward:
+                                f_rew = np.array(
+                                    compute_efficiency_rewards(f_clean, horizon=horizon, fork_step=int(cand["step"])),
+                                    dtype=np.float32,
+                                )
+                            else:
+                                f_rew = np.array([1.0 if r["success"] else 0.0 for r in f_clean], dtype=np.float32)
+                            f_valid = float(np.std(f_rew)) >= 1e-6
                         else:
-                            f_rew = np.array([1.0 if r["success"] else 0.0 for r in f_clean], dtype=np.float32)
-                        f_valid = float(np.std(f_rew)) >= 1e-6
-                    else:
-                        f_rew = np.zeros(0, dtype=np.float32)
-                        f_valid = False
+                            f_rew = np.zeros(0, dtype=np.float32)
+                            f_valid = False
 
-                    cat = fork_tracker.record_trigger(
-                        step=step,
-                        task=task,
-                        seed=seed,
-                        w_tag=w_tag,
-                        root_ok=root_ok,
-                        root_n=len(rewards),
-                        candidate=cand,
-                        fork_ok=f_ok,
-                        fork_n=len(f_clean),
-                        fork_valid=f_valid,
-                        elapsed_s=dt_fork,
-                    )
-                    tag_lbl = "RESCUED" if (root_ok == 0 and f_valid) else ("FORWARD" if root_ok > 0 and f_valid else "NO_VAR")
-                    print(
-                        f"[Fork-GRPO {tag_lbl}] Step {step}: {task}_s{seed} cat={cat} "
-                        f"reason={cand['reason']} turn={cand['turn']} step={cand['step']} temp={cand['temperature']} -> "
-                        f"ok={f_ok}/{len(f_clean)} (valid={f_valid}, {dt_fork:.1f}s)",
-                        flush=True,
-                    )
-                    if f_valid:
-                        valid_groups_data.append((key, f_clean, f_rew, int(cand["turn"]), cat))
-                        if root_ok == 0:
-                            break  # dead group already rescued; skip secondary candidate
+                        cat = fork_tracker.record_trigger(
+                            step=step,
+                            task=task,
+                            seed=seed,
+                            w_tag=w_tag,
+                            root_ok=root_ok,
+                            root_n=len(rewards),
+                            candidate=cand,
+                            fork_ok=f_ok,
+                            fork_n=len(f_clean),
+                            fork_valid=f_valid,
+                            elapsed_s=dt_fork,
+                        )
+                        tag_lbl = "RESCUED" if (root_ok == 0 and f_valid) else ("FORWARD" if root_ok > 0 and f_valid else "NO_VAR")
+                        print(
+                            f"[Fork-GRPO {tag_lbl}] Step {step}: {task}_s{seed} cat={cat} "
+                            f"reason={cand['reason']} turn={cand['turn']} step={cand['step']} temp={cand['temperature']} -> "
+                            f"ok={f_ok}/{len(f_clean)} (valid={f_valid}, {dt_fork:.1f}s)",
+                            flush=True,
+                        )
+                        if f_valid:
+                            valid_groups_data.append((key, f_clean, f_rew, int(cand["turn"]), cat))
+                            if root_ok == 0:
+                                break  # dead group already rescued; skip secondary candidate
 
-        if args.enable_fork:
-            for sf in set(step_snap_files):
-                try:
-                    Path(sf).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            fork_step_stats = fork_tracker.finish_step()
-        else:
-            fork_step_stats = {
-                "triggers": 0, "valid": 0, "rescued": 0,
-                "forward": 0, "forward_valid": 0, "seconds": 0.0, "by_category": {},
-            }
+            if args.enable_fork:
+                for sf in set(step_snap_files):
+                    try:
+                        Path(sf).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                fork_step_stats = fork_tracker.finish_step()
+            else:
+                fork_step_stats = {
+                    "triggers": 0, "valid": 0, "rescued": 0,
+                    "forward": 0, "forward_valid": 0, "seconds": 0.0, "by_category": {},
+                }
 
-        (roll_dir / "summary.json").write_text(json.dumps(all_eps, indent=2) + "\n")
-        train_ok = sum(1 for r in all_eps if r["success"])
-        train_n = len(all_eps)
-        avg_turns = float(np.mean([r["turns"] for r in all_eps])) if all_eps else 0.0
-        print(
-            f"[Rollout {step_tag}] success={train_ok}/{train_n} ({train_ok/max(1,train_n):.1%}), "
-            f"avg_turns={avg_turns:.1f}, gen_batches={gen_batches}, total_gen_groups={total_gen_groups}",
-            flush=True,
-        )
+            (roll_dir / "summary.json").write_text(json.dumps(all_eps, indent=2) + "\n")
+            train_ok = sum(1 for r in all_eps if r["success"])
+            train_n = len(all_eps)
+            avg_turns = float(np.mean([r["turns"] for r in all_eps])) if all_eps else 0.0
+            print(
+                f"[Rollout {step_tag}] success={train_ok}/{train_n} ({train_ok/max(1,train_n):.1%}), "
+                f"avg_turns={avg_turns:.1f}, gen_batches={gen_batches}, total_gen_groups={total_gen_groups}",
+                flush=True,
+            )
 
-        # 3. GRPO Advantage & Gradient Update (cap to target_valid_groups for consistent batch size)
+        # 3. GRPO Advantage & Full-Parameter Gradient Update (lockstep across FSDP ranks)
         optimizer.zero_grad(set_to_none=True)
-        selected_groups = valid_groups_data[: args.target_valid_groups]
-        valid_groups = len(selected_groups)
         used_trajs = 0
-        traj_items: list[tuple[dict[str, torch.Tensor], torch.Tensor, float, str | None]] = []
+        if rank == 0:
+            selected_groups = valid_groups_data[: args.target_valid_groups]
+            valid_groups = len(selected_groups)
+            for _key, g, rewards, fork_turn, fork_cat in selected_groups:
+                std = float(np.std(rewards))
+                mean_r = float(np.mean(rewards))
+                for r, rew in zip(g, rewards):
+                    adv = float((rew - mean_r) / (std + 1e-6))
+                    if abs(adv) < 1e-6:
+                        continue
+                    traj_specs.append((str(roll_gw / r["ep_tag"]), adv, int(fork_turn), fork_cat))
+        if is_fsdp:
+            box = [traj_specs]
+            dist.broadcast_object_list(box, src=0)
+            traj_specs = box[0]
 
-        for _key, g, rewards, fork_turn, fork_cat in selected_groups:
-            std = float(np.std(rewards))
-            mean_r = float(np.mean(rewards))
-            for r, rew in zip(g, rewards):
-                adv = float((rew - mean_r) / (std + 1e-6))
-                if abs(adv) < 1e-6:
-                    continue
-                built = build_trajectory_inputs(
-                    processor,
-                    roll_gw / r["ep_tag"],
-                    args.max_seq_len,
-                    prefix_mask_turns=int(fork_turn),
-                )
-                if built is not None:
-                    inputs, mask = built
-                    traj_items.append((inputs, mask, adv, fork_cat))
+        traj_items: list[tuple[dict[str, torch.Tensor], torch.Tensor, float, str | None]] = []
+        for gw_dir_str, adv, fork_turn, fork_cat in traj_specs:
+            built = build_trajectory_inputs(
+                processor,
+                Path(gw_dir_str),
+                args.max_seq_len,
+                prefix_mask_turns=int(fork_turn),
+            )
+            if built is not None:
+                inputs, mask = built
+                traj_items.append((inputs, mask, adv, fork_cat))
 
         total_loss_val = 0.0
         grad_norm_val = 0.0
@@ -1285,75 +1562,96 @@ def main() -> None:
         if traj_items:
             scale = 1.0 / len(traj_items)
             for inputs, mask, adv, fork_cat in traj_items:
-                loss, n_tok = compute_trajectory_loss(model, inputs, mask, adv, device)
+                loss, n_tok = model_or_fsdp(inputs, mask, adv)
                 if n_tok > 0:
                     scaled = loss * scale
                     scaled.backward()
                     total_loss_val += float(scaled.item())
                     used_trajs += 1
-                    fork_tracker.record_trajs_used(fork_cat, 1)
-            grad_norm_val = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
+                    if rank == 0:
+                        fork_tracker.record_trajs_used(fork_cat, 1)
+            if is_fsdp:
+                gn = model_or_fsdp.clip_grad_norm_(1.0)
+                grad_norm_val = float(gn.item() if isinstance(gn, torch.Tensor) else gn)
+            else:
+                grad_norm_val = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             if torch.cuda.is_available():
                 peak_vram_gb = float(torch.cuda.max_memory_allocated(device) / (1024 ** 3))
             torch.cuda.empty_cache()
-        if args.enable_fork:
+        if rank == 0 and args.enable_fork:
             fork_tracker.save()
 
-        # 4. Save checkpoint & hot-load LoRA into vLLM for next step
+        # 4. Save full safetensors checkpoint & restart vLLM with new weights
         next_step_tag = f"step_{step + 1:04d}"
         ckpt_dir = args.run_dir / "ckpt" / next_step_tag
-        save_peft_lora(model, ckpt_dir, rank=args.lora_rank, alpha=args.lora_alpha)
-        torch.save({"step": step + 1, "optimizer": optimizer.state_dict()}, ckpt_dir / "optimizer.pt")
-
-        lora_name = f"lora_{next_step_tag}"
-        load_lora_into_vllm(args.vllm_url, lora_name, ckpt_dir, prev_name=prev_lora_name)
-        prev_lora_name = lora_name
-        active_model = lora_name
-
-        dt_step = time.monotonic() - t_step
-        row = {
-            "step": step,
-            "policy": lora_name if used_trajs > 0 else active_model,
-            "train_success": train_ok / max(1, train_n),
-            "train_ok": train_ok,
-            "train_n": train_n,
-            "valid_groups": valid_groups,
-            "total_gen_groups": total_gen_groups,
-            "gen_batches": gen_batches,
-            "used_trajs": used_trajs,
-            "fork_enabled": bool(args.enable_fork),
-            "fork_triggers": int(fork_step_stats["triggers"]),
-            "fork_valid": int(fork_step_stats["valid"]),
-            "fork_rescued": int(fork_step_stats["rescued"]),
-            "fork_forward": int(fork_step_stats["forward"]),
-            "fork_forward_valid": int(fork_step_stats["forward_valid"]),
-            "fork_seconds": float(fork_step_stats["seconds"]),
-            "fork_by_category": fork_step_stats["by_category"],
-            "downweighted_states": sampler.downweighted_count,
-            "skipped_total": sampler.skipped_total,
-            "recoveries_total": sampler.recoveries_total,
-            "avg_turns": avg_turns,
-            "loss": total_loss_val,
-            "grad_norm": grad_norm_val,
-            "step_seconds": round(dt_step, 1),
-            **val_metrics,
-        }
-        history.append(row)
-        with metrics_path.open("a") as f:
-            f.write(json.dumps(row) + "\n")
-        write_progress_md(args.run_dir, args.run_title, history, fork_tracker=fork_tracker, fork_enabled=args.enable_fork)
-        print(
-            f"[Update {step_tag}] valid={valid_groups}/{total_gen_groups} (batches={gen_batches}), "
-            f"used_trajs={used_trajs}, loss={total_loss_val:.4f}, grad_norm={grad_norm_val:.3f}, "
-            f"peak_vram={peak_vram_gb:.2f}GiB, dw={sampler.downweighted_count}, skip={sampler.skipped_total}, "
-            f"dt={dt_step:.1f}s -> next={active_model}",
-            flush=True,
+        save_full_checkpoint(
+            is_fsdp=is_fsdp,
+            rank=rank,
+            model_or_fsdp=model_or_fsdp,
+            raw_model=raw_model,
+            processor=processor,
+            optimizer=optimizer,
+            step_next=step + 1,
+            ckpt_dir=ckpt_dir,
         )
+        if rank == 0:
+            prune_old_checkpoints(
+                args.run_dir / "ckpt",
+                latest_step=step + 1,
+                keep_last=args.keep_last_ckpts,
+                eval_every=args.eval_every,
+                total_steps=args.steps,
+            )
+            assert vllm_mgr is not None
+            vllm_mgr.reload(ckpt_dir, tag=next_step_tag)
+            policy_label = f"full_{next_step_tag}"
+            dt_step = time.monotonic() - t_step
+            row = {
+                "step": step,
+                "policy": policy_label,
+                "train_success": train_ok / max(1, train_n),
+                "train_ok": train_ok,
+                "train_n": train_n,
+                "valid_groups": valid_groups,
+                "total_gen_groups": total_gen_groups,
+                "gen_batches": gen_batches,
+                "used_trajs": used_trajs,
+                "fork_enabled": bool(args.enable_fork),
+                "fork_triggers": int(fork_step_stats["triggers"]),
+                "fork_valid": int(fork_step_stats["valid"]),
+                "fork_rescued": int(fork_step_stats["rescued"]),
+                "fork_forward": int(fork_step_stats["forward"]),
+                "fork_forward_valid": int(fork_step_stats["forward_valid"]),
+                "fork_seconds": float(fork_step_stats["seconds"]),
+                "fork_by_category": fork_step_stats["by_category"],
+                "downweighted_states": sampler.downweighted_count,
+                "skipped_total": sampler.skipped_total,
+                "recoveries_total": sampler.recoveries_total,
+                "avg_turns": avg_turns,
+                "loss": total_loss_val,
+                "grad_norm": grad_norm_val,
+                "peak_vram_gb": round(peak_vram_gb, 2),
+                "step_seconds": round(dt_step, 1),
+                **val_metrics,
+            }
+            history.append(row)
+            with metrics_path.open("a") as f:
+                f.write(json.dumps(row) + "\n")
+            write_progress_md(args.run_dir, args.run_title, history, fork_tracker=fork_tracker, fork_enabled=args.enable_fork)
+            print(
+                f"[Update {step_tag}] valid={valid_groups}/{total_gen_groups} (batches={gen_batches}), "
+                f"used_trajs={used_trajs}, loss={total_loss_val:.4f}, grad_norm={grad_norm_val:.3f}, "
+                f"peak_vram={peak_vram_gb:.2f}GiB, dw={sampler.downweighted_count}, skip={sampler.skipped_total}, "
+                f"dt={dt_step:.1f}s -> next={policy_label}",
+                flush=True,
+            )
+        if is_fsdp:
+            dist.barrier()
 
-    # Final greedy held-out validation on the final trained checkpoint (lora_step_XXXX)
-    if args.steps > 0 and (not history or int(history[-1]["step"]) < args.steps):
+    # Final greedy held-out validation on the final full checkpoint
+    if rank == 0 and args.steps > 0 and (not history or int(history[-1]["step"]) < args.steps):
         t_final = time.monotonic()
         final_tag = f"step_{args.steps:04d}"
         eval_dir = args.run_dir / "eval" / final_tag
@@ -1423,7 +1721,13 @@ def main() -> None:
             flush=True,
         )
 
-    print("\n=== ONLINE GRPO TRAINING COMPLETE ===", flush=True)
+    if rank == 0:
+        if vllm_mgr is not None:
+            vllm_mgr.stop()
+        print("\n=== ONLINE GRPO TRAINING COMPLETE ===", flush=True)
+    if is_fsdp:
+        dist.barrier()
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
