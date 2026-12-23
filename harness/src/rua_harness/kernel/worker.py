@@ -12,11 +12,13 @@ not count); the host also stops cells that sit idle too long.
 from __future__ import annotations
 
 import ast
+import copy
 import importlib
 import inspect
 import io
 import linecache
 import os
+import pickle
 import resource
 import signal
 import sys
@@ -31,6 +33,10 @@ from .sandbox import cell_builtins, landlock, seccomp_lockdown
 OUTPUT_CAP = 200_000
 #: Address space of the worker (numpy arrays included).
 MEMORY_CAP = 24 << 30
+_CORE_NS_KEYS = frozenset({
+    "robot", "np", "numpy", "math",
+    "RobotError", "NotExecuted", "Blocked", "Dropped", "NotFound",
+})
 
 
 class CellTimeout(BaseException):
@@ -214,6 +220,35 @@ class Worker:
                 t0 = time.time()
                 out, err, stopped = self.run_cell(msg[1])
                 wire.send(self.conn, ("done", out, err, stopped, time.time() - t0))
+            elif msg[0] == "export_ns":
+                snap_id = msg[1]
+                if snap_id is not None:
+                    src = (self.ns.get("_FORK_SAVED_NS") or {}).get(int(snap_id)) or {}
+                else:
+                    src = self.ns
+                out = {}
+                for k, v in src.items():
+                    if not isinstance(k, str) or k.startswith("_") or k in _CORE_NS_KEYS:
+                        continue
+                    try:
+                        wire.HostUnpickler(io.BytesIO(pickle.dumps(v, protocol=pickle.HIGHEST_PROTOCOL))).load()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    out[k] = v
+                wire.send(self.conn, ("ns", out))
+            elif msg[0] == "import_ns":
+                data = msg[1] if isinstance(msg[1], dict) else {}
+                for k in list(self.ns.keys()):
+                    if not k.startswith("__") and k not in _CORE_NS_KEYS and k != "_FORK_SAVED_NS":
+                        del self.ns[k]
+                for k, v in data.items():
+                    if not isinstance(k, str) or k.startswith("_") or k in _CORE_NS_KEYS:
+                        continue
+                    try:
+                        self.ns[k] = copy.deepcopy(v)
+                    except Exception:  # noqa: BLE001
+                        self.ns[k] = v
+                wire.send(self.conn, ("ns_ok", len(data)))
             elif msg[0] == "quit":
                 return
 

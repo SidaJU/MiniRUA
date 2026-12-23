@@ -13,7 +13,9 @@ set -euo pipefail
 #   SUITES="libero_spatial,libero_object,libero_goal,libero_10"
 #   TRAIN_SEEDS=10 VAL_SEED=10 EVAL_FULL_ONLY=1 MIX_K2=0 RESUME=0  # aligns with LEARN_SEEDS=0..9, VAL=10..19, TEST=20..29
 
-ROOT="/pfs/slfan/SIDAZHU/MiniRUA"
+#   ENABLE_FORK=0|1 FORK_STRATEGY=auto FORK_GROUP_SIZE=8 FORK_TEMP="" FORK_ON_SPARSE=1 FORK_DENSE_REWARD=0
+
+ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
 SCRIPT_DIR="${ROOT}/experiments/baseline_libero4"
 RUN_NAME="${1:-baseline_libero4_official}"
 MODEL_PATH="${2:-${ROOT}/work/models/Fast-RUA-4B-SFT}"
@@ -46,6 +48,14 @@ VAL_SEED="${VAL_SEED:-10}"         # official VALIDATION_SEEDS = 10..19 (keep TE
 EVAL_FULL_ONLY="${EVAL_FULL_ONLY:-1}"
 MIX_K2="${MIX_K2:-0}"
 RESUME="${RESUME:-0}"
+
+# One-switch Fork-GRPO configuration (ENABLE_FORK=0 keeps exact official baseline)
+ENABLE_FORK="${ENABLE_FORK:-0}"
+FORK_STRATEGY="${FORK_STRATEGY:-auto}"
+FORK_GROUP_SIZE="${FORK_GROUP_SIZE:-${GROUP_SIZE:-8}}"
+FORK_TEMP="${FORK_TEMP:-}"
+FORK_ON_SPARSE="${FORK_ON_SPARSE:-1}"
+FORK_DENSE_REWARD="${FORK_DENSE_REWARD:-0}"
 
 source "${ROOT}/harness/config/env.sh"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -131,7 +141,7 @@ fi
 curl -sf --max-time 5 "http://127.0.0.1:${VLLM_PORT}/health" >/dev/null || { echo "vLLM failed!"; tail -n 30 "${RUN_DIR}/vllm.log"; exit 1; }
 
 echo "[3/4] Starting rl_gateway.py on port ${GW_PORT}..."
-PYTHONUNBUFFERED=1 "${ROOT}/work/envs/harness/bin/python" "${ROOT}/work/runs/rl_4b_spatial/rl_gateway.py" \
+PYTHONUNBUFFERED=1 "${ROOT}/work/envs/harness/bin/python" "${SCRIPT_DIR}/rl_gateway.py" \
   --port "${GW_PORT}" --model "fast-rua-4b" \
   --upstream "http://127.0.0.1:${VLLM_PORT}/v1/chat/completions" \
   --records-dir "${RUN_DIR}/rollouts/init_gw" \
@@ -157,12 +167,21 @@ if [[ "${EVAL_FULL_ONLY}" == "1" ]]; then EXTRA_FLAGS+=("--eval-full-only"); fi
 if [[ "${MIX_K2}" == "1" ]]; then EXTRA_FLAGS+=("--mix-k2"); fi
 if [[ "${RESUME}" == "1" ]]; then EXTRA_FLAGS+=("--resume"); fi
 
-echo "[4/4] Starting Online GRPO Trainer on GPU ${TRAINER_GPU}..."
-CUDA_VISIBLE_DEVICES="${TRAINER_GPU}" PYTHONUNBUFFERED=1 \
+RUN_TAG="Baseline"
+if [[ "${ENABLE_FORK}" == "1" ]]; then
+  RUN_TAG="Fork-GRPO"
+  EXTRA_FLAGS+=("--enable-fork" "--fork-strategy" "${FORK_STRATEGY}" "--fork-group-size" "${FORK_GROUP_SIZE}")
+  if [[ -n "${FORK_TEMP}" ]]; then EXTRA_FLAGS+=("--fork-temp" "${FORK_TEMP}"); fi
+  if [[ "${FORK_ON_SPARSE}" == "0" ]]; then EXTRA_FLAGS+=("--no-fork-on-sparse"); fi
+  if [[ "${FORK_DENSE_REWARD}" == "1" ]]; then EXTRA_FLAGS+=("--fork-dense-reward"); fi
+fi
+
+echo "[4/4] Starting Online GRPO Trainer [${RUN_TAG}] on GPU ${TRAINER_GPU} (ENABLE_FORK=${ENABLE_FORK})..."
+MINIRUA_ROOT="${ROOT}" CUDA_VISIBLE_DEVICES="${TRAINER_GPU}" PYTHONUNBUFFERED=1 \
   "${ROOT}/work/envs/server/bin/python" "${SCRIPT_DIR}/online_grpo_libero4.py" \
   --run-dir "${RUN_DIR}" \
   --model-path "${MODEL_PATH}" \
-  --run-title "LIBERO 4-Suite Official Baseline (${RUN_NAME})" \
+  --run-title "LIBERO 4-Suite [${RUN_TAG}] (${RUN_NAME})" \
   --suites "${SUITES}" \
   --train-seeds "${TRAIN_SEEDS}" \
   --val-seed "${VAL_SEED}" \

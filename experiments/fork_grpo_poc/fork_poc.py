@@ -123,23 +123,45 @@ def select_fork_candidates(
             "rem": int(horizon) - int(snap["step"]),
         })
 
-    # 1. Forward milestone candidate
+    # 1. Poison-free forward anchor selection
+    succ_runs = [r for r in root_runs if r.get("success")]
     fwd_found = False
     if eff_strategy in ("auto", "subgoal", "milestone", "both"):
-        table = FORWARD_MILESTONE_ORDER[:1] if eff_strategy == "subgoal" else FORWARD_MILESTONE_ORDER
-        for key, name, reason in table:
-            snap = _best_rem_entry(root_runs, key, horizon, eff_min_rem)
-            if snap is not None:
-                _add(name, "forward", reason, snap, fwd_temp)
-                fwd_found = True
-                break
+        # Priority 1: Verified net BDDL subgoal progress (sg_done > sg_init); prefer successful roots.
+        sg_snap = _best_rem_entry(succ_runs, "first_subgoal_snap", horizon, eff_min_rem)
+        if sg_snap is None:
+            sg_snap = _best_rem_entry(root_runs, "first_subgoal_snap", horizon, eff_min_rem)
+        if sg_snap is not None:
+            _add("fork_after_verified_subgoal_progress", "forward", "bddl_subgoal_progress", sg_snap, fwd_temp)
+            fwd_found = True
 
-    # 2. Rollback-before-failure candidate
-    all_failed = all(not bool(r.get("success")) for r in root_runs)
+        # Priority 2: Hindsight clean-prefix from successful roots (never poisoned).
+        if not fwd_found and eff_strategy != "subgoal" and succ_runs:
+            for key, name, reason in (
+                ("first_verified_grasp_snap", "fork_from_success_verified_grasp", "success_verified_grasp"),
+                ("success_midpoint_snap", "fork_from_success_midpoint", "success_midpoint"),
+            ):
+                snap = _best_rem_entry(succ_runs, key, horizon, eff_min_rem)
+                if snap is not None:
+                    _add(name, "forward", reason, snap, fwd_temp)
+                    fwd_found = True
+                    break
+
+        # Priority 3: Fallback when 0/K root succeeded — only clean lifted hold with >=45% budget left.
+        if not fwd_found and eff_strategy != "subgoal" and not succ_runs:
+            safe_rem = max(eff_min_rem, int(round(0.45 * int(horizon))))
+            vg_snap = _best_rem_entry(root_runs, "first_verified_grasp_snap", horizon, safe_rem)
+            if vg_snap is not None:
+                _add("fork_after_verified_grasp", "forward", "verified_grasp", vg_snap, fwd_temp)
+                fwd_found = True
+
+    # 2. Rollback-before-failure candidate (only when <=50% horizon spent, >=50% remaining)
+    all_failed = not succ_runs
     want_rollback = eff_strategy in ("rollback", "both") or (
         eff_strategy == "auto" and (not fwd_found or all_failed)
     )
     if want_rollback and not require_subgoal:
+        max_rb_step = int(round(0.50 * int(horizon)))
         rb_pool: list[tuple[tuple[int, int, int, int, int], dict[str, Any], dict[str, Any]]] = []
         for r in root_runs:
             if r.get("success"):
@@ -147,8 +169,9 @@ def select_fork_candidates(
             snap = r.get("rollback_before_failure_snap")
             if snap is None:
                 continue
-            rem = int(horizon) - int(snap["step"])
-            if rem < eff_min_rem:
+            s_step = int(snap["step"])
+            rem = int(horizon) - s_step
+            if rem < eff_min_rem or s_step > max_rb_step:
                 continue
             score = (
                 int(r.get("subgoal_done_max", 0)),
@@ -388,9 +411,12 @@ class ForkEpisode(Episode):
         first_pre_progress_not_found: tuple[int, str] | None = None
         first_soft_fail: tuple[int, str] | None = None
 
+        init_sgs = ((initial_snap or {}).get("sim_snap") or {}).get("sim", {}).get("subgoals") or []
+        initial_sg_done = sum(1 for g in init_sgs if g.get("ok"))
+        initial_sg_tot = len(init_sgs)
         snap_trace: list[dict[str, Any]] = []
-        subgoal_done_max = 0
-        subgoal_total = 0
+        subgoal_done_max = initial_sg_done
+        subgoal_total = initial_sg_tot
         err = None
 
         try:
@@ -403,7 +429,10 @@ class ForkEpisode(Episode):
                     break
                 step_before_turn = int((self.session.status or {}).get("step") or 0)
                 had_progress_before_turn = (
-                    subgoal_done_max >= 1 or verified_grasp_seen or verified_place_seen or grasp_ok_seen
+                    subgoal_done_max > initial_sg_done
+                    or verified_grasp_seen
+                    or verified_place_seen
+                    or grasp_ok_seen
                 )
                 self.conv.trim()
                 text, raw_calls, _usage = self._ask_with_temp(temperature=temperature)
@@ -572,13 +601,13 @@ class ForkEpisode(Episode):
                         first_soft_fail = (self.turns, reason)
 
                     if budget_ok:
-                        if sg_done >= 1 and first_subgoal_snap is None:
+                        if sg_done > initial_sg_done and int(snap["step"]) > 0 and first_subgoal_snap is None:
                             first_subgoal_snap = snap
-                        if turn_verified_place and first_verified_place_snap is None:
+                        if subgoal_total > 1 and turn_verified_place and first_verified_place_snap is None:
                             first_verified_place_snap = snap
                         if turn_verified_grasp and first_verified_grasp_snap is None:
                             first_verified_grasp_snap = snap
-                        if turn_release_after_grasp and first_release_snap is None:
+                        if subgoal_total > 1 and turn_release_after_grasp and first_release_snap is None:
                             first_release_snap = snap
                         if turn_grasp_ok and first_grasp_snap is None:
                             first_grasp_snap = snap
@@ -593,6 +622,31 @@ class ForkEpisode(Episode):
         st = self.session.status or {}
         succ = bool(st.get("success", False))
         step = int(st.get("step", -1))
+
+        # Hindsight clean-prefix midpoint from successful trajectories
+        success_midpoint_snap: dict[str, Any] | None = None
+        if record_snaps and succ and turn_snaps:
+            target_step = 0.45 * float(step)
+            trace_by_turn = {int(tr["turn"]): tr for tr in snap_trace}
+            best_key: tuple[int, float, int] | None = None
+            for t_idx, s_obj in turn_snaps.items():
+                s_step = int(s_obj["step"])
+                if not (0 < s_step < step):
+                    continue
+                if horizon - s_step < eff_min_rem:
+                    continue
+                tr = trace_by_turn.get(int(t_idx))
+                is_clean = (
+                    tr is not None
+                    and not tr.get("blocked")
+                    and not tr.get("stalled")
+                    and not tr.get("slipped")
+                    and not tr.get("empty_close")
+                )
+                key = (0 if is_clean else 1, abs(float(s_step) - target_step), -int(horizon - s_step))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    success_midpoint_snap = s_obj
 
         # Select rollback snapshot strictly BEFORE the chosen failure turn
         rollback_snap: dict[str, Any] | None = None
@@ -637,6 +691,7 @@ class ForkEpisode(Episode):
             "verified_grasp_seen": verified_grasp_seen,
             "release_after_grasp_seen": release_after_grasp_seen,
             "verified_place_seen": verified_place_seen,
+            "subgoal_init": initial_sg_done,
             "subgoal_done_max": subgoal_done_max,
             "subgoal_total": subgoal_total,
             "subgoal_max": f"{subgoal_done_max}/{subgoal_total}",
@@ -646,6 +701,7 @@ class ForkEpisode(Episode):
             "first_subgoal_snap": first_subgoal_snap,
             "first_verified_place_snap": first_verified_place_snap,
             "first_verified_grasp_snap": first_verified_grasp_snap,
+            "success_midpoint_snap": success_midpoint_snap,
             "first_release_snap": first_release_snap,
             "first_grasp_snap": first_grasp_snap,
             "first_blocked_snap": first_blocked_snap,
@@ -786,7 +842,7 @@ def main():
             root_rows.append({k: v for k, v in r.items() if not k.endswith("_snap") and k != "snap_trace"})
             print(
                 f"  root #{i}: succ={r['success']} end={r['end']} turns={r['turns']} step={r['step']} "
-                f"sg={r['subgoal_max']} blk={r['blocked']} stl={r['stalled']} slp={r['slipped']} "
+                f"sg={r['subgoal_max']}(init={r['subgoal_init']}) blk={r['blocked']} stl={r['stalled']} slp={r['slipped']} "
                 f"empty={r['empty_close']} nf={r['not_found']} "
                 f"grasp={r['grasp_ok_seen']} vgrasp={r['verified_grasp_seen']} "
                 f"rel={r['release_after_grasp_seen']} vplace={r['verified_place_seen']} "

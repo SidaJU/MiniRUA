@@ -146,6 +146,37 @@ class Kernel:
         except subprocess.TimeoutExpired:
             pass
 
+    def export_ns(self, snap_id: int | None = None, timeout: float = 10.0) -> dict[str, Any]:
+        if self.proc is None or self.proc.poll() is not None or self.conn is None:
+            return {}
+        wire.send(self.conn, ("export_ns", snap_id))
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.conn.poll(0.5):
+                break
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                return {}
+        msg = wire.recv_untrusted(self.conn)
+        if isinstance(msg, tuple) and len(msg) >= 2 and msg[0] == "ns" and isinstance(msg[1], dict):
+            return msg[1]
+        return {}
+
+    def import_ns(self, data: dict[str, Any], timeout: float = 10.0) -> int:
+        if self.proc is None or self.proc.poll() is not None or self.conn is None:
+            self.start()
+        payload = dict(data) if isinstance(data, dict) else {}
+        wire.send(self.conn, ("import_ns", payload))
+        deadline = time.monotonic() + timeout
+        while True:
+            if self.conn.poll(0.5):
+                break
+            if self.proc.poll() is not None or time.monotonic() > deadline:
+                return 0
+        msg = wire.recv_untrusted(self.conn)
+        if isinstance(msg, tuple) and len(msg) >= 2 and msg[0] == "ns_ok":
+            return int(msg[1])
+        return 0
+
     # -- cells -------------------------------------------------------------------------------------
     def run(self, code: str) -> CellResult:
         restarted = False

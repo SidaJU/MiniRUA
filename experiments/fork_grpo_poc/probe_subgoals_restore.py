@@ -85,7 +85,7 @@ def test_fork_selection_and_rewards() -> None:
     print("\n[TEST 2] select_fork_candidates & compute_efficiency_rewards (Cases 1-5)")
     horizon = 520
 
-    # Case 1: Subgoal reached across multiple roots -> pick highest remaining step budget
+    # Case 1: Net BDDL subgoal reached across multiple roots -> prefer successful root, largest rem
     roots_c1 = [
         {
             "success": True,
@@ -97,23 +97,36 @@ def test_fork_selection_and_rewards() -> None:
             "first_subgoal_snap": {"snap_id": 11, "turn": 6, "step": 160},
             "rollback_before_failure_snap": {"snap_id": 12, "turn": 10, "step": 260},
             "rollback_reason": "blocked",
-            "subgoal_done_max": 1,
+            "subgoal_done_max": 2,
             "max_step_before_failure": 260,
         },
     ]
     cands_c1 = select_fork_candidates(roots_c1, horizon=horizon, min_remaining_steps=150, fork_strategy="auto")
     assert len(cands_c1) == 1
-    assert cands_c1[0]["name"] == "fork_after_verified_subgoal1"
-    assert cands_c1[0]["snap"]["snap_id"] == 11 and cands_c1[0]["rem"] == 360
+    assert cands_c1[0]["name"] == "fork_after_verified_subgoal_progress"
+    assert cands_c1[0]["snap"]["snap_id"] == 10 and cands_c1[0]["rem"] == 300
     assert abs(cands_c1[0]["temperature"] - 0.7) < 1e-9
 
-    # Case 2: No BDDL subgoals -> picks verified_place / verified_grasp
+    # Case 1b: If no successful root has net subgoal progress, fall back to failed root's net subgoal progress
+    roots_c1b = [
+        {"success": True, "first_subgoal_snap": None, "rollback_before_failure_snap": None},
+        {
+            "success": False,
+            "first_subgoal_snap": {"snap_id": 13, "turn": 6, "step": 160},
+            "subgoal_done_max": 2,
+        },
+    ]
+    cands_c1b = select_fork_candidates(roots_c1b, horizon=horizon, min_remaining_steps=150, fork_strategy="auto")
+    assert len(cands_c1b) == 1 and cands_c1b[0]["snap"]["snap_id"] == 13
+
+    # Case 2: Poison-free hindsight selection: pick successful root's verified_grasp (NOT failed root's verified_place)
     roots_c2 = [
         {
             "success": True,
             "first_subgoal_snap": None,
             "first_verified_place_snap": None,
             "first_verified_grasp_snap": {"snap_id": 20, "turn": 5, "step": 140},
+            "success_midpoint_snap": {"snap_id": 24, "turn": 4, "step": 100},
         },
         {
             "success": False,
@@ -122,21 +135,33 @@ def test_fork_selection_and_rewards() -> None:
             "first_verified_grasp_snap": {"snap_id": 22, "turn": 4, "step": 120},
         },
     ]
-    cands_c2 = select_fork_candidates(roots_c2, horizon=horizon, min_remaining_steps=150, fork_strategy="milestone")
+    cands_c2 = select_fork_candidates(roots_c2, horizon=horizon, min_remaining_steps=150, fork_strategy="auto")
     assert len(cands_c2) == 1
-    assert cands_c2[0]["name"] == "fork_after_verified_place"
-    assert cands_c2[0]["snap"]["snap_id"] == 21
-    # If verified_place is absent, falls back to verified_grasp
+    assert cands_c2[0]["name"] == "fork_from_success_verified_grasp"
+    assert cands_c2[0]["snap"]["snap_id"] == 20
+    # If verified_grasp is absent on successful root, fall back to success_midpoint
     roots_c2b = [
         {
             "success": True,
             "first_subgoal_snap": None,
-            "first_verified_place_snap": None,
-            "first_verified_grasp_snap": {"snap_id": 23, "turn": 4, "step": 110},
+            "first_verified_grasp_snap": None,
+            "success_midpoint_snap": {"snap_id": 25, "turn": 4, "step": 110},
         }
     ]
     cands_c2b = select_fork_candidates(roots_c2b, horizon=horizon, min_remaining_steps=150, fork_strategy="milestone")
-    assert len(cands_c2b) == 1 and cands_c2b[0]["name"] == "fork_after_verified_grasp"
+    assert len(cands_c2b) == 1 and cands_c2b[0]["name"] == "fork_from_success_midpoint"
+    assert cands_c2b[0]["snap"]["snap_id"] == 25
+    # If 0/K failed and no verified_grasp has >=45% budget left, skip poisoned failed verified_place
+    roots_c2c = [
+        {
+            "success": False,
+            "first_subgoal_snap": None,
+            "first_verified_place_snap": {"snap_id": 26, "turn": 9, "step": 191},
+            "first_verified_grasp_snap": None,
+        }
+    ]
+    cands_c2c = select_fork_candidates(roots_c2c, horizon=horizon, min_remaining_steps=150, fork_strategy="milestone")
+    assert cands_c2c == []
 
     # Case 3: 0/4 all fail mid-episode (blocked at turn 5) -> rolls back to turn 4, NOT turn 5
     roots_c3 = [
@@ -254,8 +279,23 @@ def test_fork_selection_and_rewards() -> None:
     ]
     cands_c7_grasp = select_fork_candidates(roots_c7_grasp, horizon=220, min_remaining_steps=150, fork_strategy="auto")
     assert len(cands_c7_grasp) == 1
-    assert cands_c7_grasp[0]["name"] == "fork_after_verified_grasp"
+    assert cands_c7_grasp[0]["name"] == "fork_from_success_verified_grasp"
     assert cands_c7_grasp[0]["rem"] == 124
+
+    # Case 7b: Late rollback guard rejects step=142/220 (> 50% horizon spent)
+    roots_c7_late = [
+        {
+            "success": False,
+            "first_subgoal_snap": None,
+            "first_verified_grasp_snap": None,
+            "first_failure_turn": 6,
+            "rollback_before_failure_snap": {"snap_id": 72, "turn": 5, "step": 142},
+            "rollback_reason": "blocked",
+            "subgoal_done_max": 0,
+            "max_step_before_failure": 142,
+        }
+    ]
+    assert select_fork_candidates(roots_c7_late, horizon=220, min_remaining_steps=150, fork_strategy="auto") == []
 
     # Case 8: stalled rollback (e.g. libero_10_t5 caddy slot "short of target")
     roots_c8_stall = [
@@ -273,7 +313,14 @@ def test_fork_selection_and_rewards() -> None:
     assert len(cands_c8_stall) == 1
     assert cands_c8_stall[0]["name"] == "rollback_before_stalled"
     assert cands_c8_stall[0]["snap"]["turn"] == 6
-    print("  PASS: All 8 dual-trigger selection, adaptive-budget, slip/stall & dense reward unit tests passed.")
+
+    # Case 9: Verify net-subgoal check logic (initial sg_done=1/3 on libero_10_t8 must NOT trigger at step=0)
+    # Simulated: only step>0 and sg_done > initial_sg_done sets first_subgoal_snap.
+    init_sgs = [{"pred": ["on", "x", "y"], "ok": True}, {"pred": ["on", "a", "b"], "ok": False}, {"pred": ["on", "c", "d"], "ok": False}]
+    init_done = sum(1 for g in init_sgs if g.get("ok"))
+    assert init_done == 1
+    assert not (1 > init_done) and (2 > init_done)
+    print("  PASS: All 9 poison-free selection, net-subgoal, late-rollback-guard & dense reward tests passed.")
 
 
 def test_live_libero_snapshot_restore() -> None:

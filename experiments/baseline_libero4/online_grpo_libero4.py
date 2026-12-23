@@ -18,8 +18,18 @@ import os
 from pathlib import Path
 import random
 import subprocess
+import sys
 import time
 from typing import Any
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from fork_utils import (
+    ForkStatsTracker,
+    compute_efficiency_rewards,
+    select_fork_candidates_from_meta,
+)
 
 import httpx
 import numpy as np
@@ -249,6 +259,180 @@ def run_one_episode(
     return summary
 
 
+def _harness_cpu_env(root: Path, mesa_dir: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env.update({
+        "CUDA_VISIBLE_DEVICES": "",
+        "MUJOCO_EGL_DEVICE_ID": "0",
+        "LD_LIBRARY_PATH": f"{mesa_dir}/lib",
+        "RUA_HARNESS_CPU_RENDER": "1",
+        "__EGL_VENDOR_LIBRARY_FILENAMES": f"{mesa_dir}/share/glvnd/egl_vendor.d/50_mesa.json",
+        "LIBGL_DRIVERS_PATH": f"{mesa_dir}/lib/dri",
+        "GALLIUM_DRIVER": "llvmpipe",
+        "LIBGL_ALWAYS_SOFTWARE": "1",
+        "LIBERO_CONFIG_PATH": str(root / "work/envs/libero/etc/libero"),
+        "MUJOCO_GL": "egl",
+        "PYOPENGL_PLATFORM": "egl",
+        "PYTHONPATH": f"{root}:{root / 'harness/src'}",
+        "OPENAI_API_KEY": "dummy",
+        "HF_HUB_OFFLINE": "1",
+        "PYTHONNOUSERSITE": "1",
+        "MINIRUA_ROOT": str(root),
+    })
+    return env
+
+
+def _run_fork_cli(
+    cmd: list[str],
+    env: dict[str, str],
+    base_summary: dict[str, Any],
+    timeout_s: int = 900,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    summary = dict(base_summary)
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        summary["end"] = "timeout"
+        summary["seconds"] = round(time.monotonic() - t0, 2)
+        summary["errors"] = [f"timeout after {timeout_s}s"]
+        return summary
+    dt = time.monotonic() - t0
+    summary["seconds"] = round(dt, 2)
+    for line in reversed(proc.stdout.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                parsed = json.loads(line)
+                summary.update(parsed)
+                summary["seconds"] = round(dt, 2)
+                break
+            except Exception:
+                pass
+    if proc.returncode != 0 and not summary.get("errors"):
+        summary["errors"] = [f"rc={proc.returncode}: {proc.stderr[-400:]}"]
+    return summary
+
+
+def run_fork_root_episode(
+    root: Path,
+    harness_python: str,
+    libero_python: str,
+    mesa_dir: str,
+    sam3_url: str,
+    geo3d_url: str,
+    depth_source: str,
+    gw_base: str,
+    model_name: str,
+    task: str,
+    seed: int,
+    ep_tag: str,
+    ep_out_dir: Path,
+    max_turns: int,
+    memory_mode: str = "none",
+    history_turns: int = 0,
+    keep_start_pictures: bool = True,
+    max_tokens: int = 2048,
+    min_remaining_steps: int = 150,
+    temperature: float = 0.7,
+) -> dict[str, Any]:
+    ep_record_root = ep_out_dir / ep_tag
+    ep_record_root.mkdir(parents=True, exist_ok=True)
+    cli = str(Path(__file__).resolve().parent / "fork_rollout_cli.py")
+    cmd = [
+        harness_python, cli,
+        "--mode", "root",
+        "--task", task,
+        "--seed", str(seed),
+        "--profile", "libero",
+        "--ep-tag", ep_tag,
+        "--out-dir", str(ep_record_root),
+        "--gw-url", gw_base,
+        "--model", model_name,
+        "--sam3-url", sam3_url,
+        "--geo3d-url", geo3d_url,
+        "--depth-source", depth_source,
+        "--memory-mode", memory_mode,
+        "--history-turns", str(history_turns),
+        "--keep-start-pictures", "1" if keep_start_pictures else "0",
+        "--max-turns", str(max_turns),
+        "--max-tokens", str(max_tokens),
+        "--temp", str(temperature),
+        "--min-remaining-steps", str(min_remaining_steps),
+        "--libero-python", libero_python,
+    ]
+    base_summary: dict[str, Any] = {
+        "ep_tag": ep_tag, "task": task, "seed": seed,
+        "history_turns": history_turns, "memory_mode": memory_mode,
+        "success": False, "turns": 0, "step": -1, "horizon": 520,
+        "end": "error", "seconds": 0.0, "record": None, "errors": [],
+        "fork_turn": 0, "fork_step": 0, "snap_file": "",
+    }
+    return _run_fork_cli(cmd, _harness_cpu_env(root, mesa_dir), base_summary)
+
+
+def run_fork_branch_episode(
+    root: Path,
+    harness_python: str,
+    libero_python: str,
+    mesa_dir: str,
+    sam3_url: str,
+    geo3d_url: str,
+    depth_source: str,
+    gw_base: str,
+    model_name: str,
+    task: str,
+    seed: int,
+    ep_tag: str,
+    ep_out_dir: Path,
+    max_turns: int,
+    restore_snap: str,
+    snap_key: str,
+    temperature: float,
+    memory_mode: str = "none",
+    history_turns: int = 0,
+    keep_start_pictures: bool = True,
+    max_tokens: int = 2048,
+    min_remaining_steps: int = 150,
+) -> dict[str, Any]:
+    ep_record_root = ep_out_dir / ep_tag
+    ep_record_root.mkdir(parents=True, exist_ok=True)
+    cli = str(Path(__file__).resolve().parent / "fork_rollout_cli.py")
+    cmd = [
+        harness_python, cli,
+        "--mode", "fork",
+        "--task", task,
+        "--seed", str(seed),
+        "--profile", "libero",
+        "--ep-tag", ep_tag,
+        "--out-dir", str(ep_record_root),
+        "--gw-url", gw_base,
+        "--model", model_name,
+        "--sam3-url", sam3_url,
+        "--geo3d-url", geo3d_url,
+        "--depth-source", depth_source,
+        "--memory-mode", memory_mode,
+        "--history-turns", str(history_turns),
+        "--keep-start-pictures", "1" if keep_start_pictures else "0",
+        "--max-turns", str(max_turns),
+        "--max-tokens", str(max_tokens),
+        "--temp", str(temperature),
+        "--use-request-temp",
+        "--min-remaining-steps", str(min_remaining_steps),
+        "--restore-snap", restore_snap,
+        "--snap-key", snap_key,
+        "--libero-python", libero_python,
+    ]
+    base_summary: dict[str, Any] = {
+        "ep_tag": ep_tag, "task": task, "seed": seed,
+        "history_turns": history_turns, "memory_mode": memory_mode,
+        "success": False, "turns": 0, "step": -1, "horizon": 520,
+        "end": "error", "seconds": 0.0, "record": None, "errors": [],
+        "fork_turn": 0, "fork_step": 0, "snap_key": snap_key,
+    }
+    return _run_fork_cli(cmd, _harness_cpu_env(root, mesa_dir), base_summary)
+
+
 def decode_data_url_image(url: str) -> Image.Image:
     _, b64 = url.split(",", 1)
     return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
@@ -314,8 +498,14 @@ def build_trajectory_inputs(
     processor: Any,
     gw_ep_dir: Path,
     max_seq_len: int,
+    prefix_mask_turns: int = 0,
 ) -> tuple[dict[str, torch.Tensor], torch.Tensor] | None:
-    """Reconstruct multi-turn trajectory (preserving tool_calls & tail turns within max_seq_len) and build mask."""
+    """Reconstruct multi-turn trajectory (preserving tool_calls & tail turns within max_seq_len) and build mask.
+
+    When ``prefix_mask_turns > 0`` (Fork-GRPO branches), assistant tokens from the first
+    ``prefix_mask_turns`` original turns are excluded from the loss mask so credit assignment
+    applies strictly to the forked suffix.
+    """
     if not gw_ep_dir.exists():
         return None
     turn_dirs = sorted([d for d in gw_ep_dir.iterdir() if d.is_dir() and d.name.isdigit()])
@@ -371,6 +561,7 @@ def build_trajectory_inputs(
             print(f"[TokenCheck WARN] {gw_ep_dir.name}: failed prompt check ({exc})", flush=True)
 
     inputs = None
+    kept_k = len(turns)
     for k in range(len(turns), 0, -1):
         cand_msgs = header + [m for t in turns[-k:] for m in t]
         hf_msgs = convert_openai_messages_to_hf(cand_msgs)
@@ -384,10 +575,14 @@ def build_trajectory_inputs(
         )
         if cand_inputs["input_ids"][0].numel() <= max_seq_len:
             inputs = cand_inputs
+            kept_k = k
             break
 
     if inputs is None:
         return None
+
+    dropped_head = len(turns) - kept_k
+    masked_asst_turns = max(0, int(prefix_mask_turns) - dropped_head)
 
     input_ids = inputs["input_ids"][0]
     tok = processor.tokenizer
@@ -400,15 +595,20 @@ def build_trajectory_inputs(
     i = 0
     n = len(ids_list)
     plen = len(prefix_ids)
+    asst_idx = 0
     while i < n:
         if ids_list[i] == im_start and ids_list[i + 1 : i + 1 + plen] == prefix_ids:
+            train_this_turn = asst_idx >= masked_asst_turns
             j = i + 1 + plen
             while j < n and ids_list[j] != im_end:
-                mask[j] = True
+                if train_this_turn:
+                    mask[j] = True
                 j += 1
             if j < n and ids_list[j] == im_end:
-                mask[j] = True
+                if train_this_turn:
+                    mask[j] = True
                 j += 1
+            asst_idx += 1
             i = j
         else:
             i += 1
@@ -594,12 +794,18 @@ class InitialStateSampling:
         return last
 
 
-def write_progress_md(run_dir: Path, title: str, history: list[dict[str, Any]]) -> None:
+def write_progress_md(
+    run_dir: Path,
+    title: str,
+    history: list[dict[str, Any]],
+    fork_tracker: ForkStatsTracker | None = None,
+    fork_enabled: bool = False,
+) -> None:
     lines = [
         f"# {title}",
         "",
-        "| Step | Policy | Train Success | Valid / Gen Groups | Gen Batches | Used Trajs | Val K=2 | Val Full | Val Combined | Avg Turns | Loss | Grad Norm | DW/Skip | Step Time |",
-        "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Step | Policy | Train Success | Valid / Gen Groups | Fork (V/T\\|R) | Gen Batches | Used Trajs | Val K=2 | Val Full | Val Combined | Avg Turns | Loss | Grad Norm | DW/Skip | Step Time |",
+        "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in history:
         if row.get("val_n"):
@@ -608,15 +814,22 @@ def write_progress_md(run_dir: Path, title: str, history: list[dict[str, Any]]) 
             vcomb = f"{row['val_success']:.1%} ({row['val_ok']}/{row['val_n']})"
         else:
             vk2 = vfull = vcomb = "-"
+        if row.get("fork_enabled") or int(row.get("fork_triggers", 0)) > 0:
+            fk_col = f"{row.get('fork_valid', 0)}/{row.get('fork_triggers', 0)}\\|{row.get('fork_rescued', 0)}"
+        else:
+            fk_col = "-"
         lines.append(
             f"| {row['step']} | `{row['policy']}` | "
             f"{row['train_success']:.1%} ({row['train_ok']}/{row['train_n']}) | "
             f"{row['valid_groups']}/{row['total_gen_groups']} | "
+            f"{fk_col} | "
             f"{row['gen_batches']} | {row['used_trajs']} | "
             f"{vk2} | {vfull} | {vcomb} | {row['avg_turns']:.1f} | "
             f"{row['loss']:.4f} | {row['grad_norm']:.3f} | "
             f"{row['downweighted_states']}/{row['skipped_total']} | {row['step_seconds']:.1f}s |"
         )
+    if fork_tracker is not None and (fork_enabled or fork_tracker.cum_triggers > 0):
+        lines.extend(fork_tracker.markdown_section())
     (run_dir / "progress.md").write_text("\n".join(lines) + "\n")
 
 
@@ -653,9 +866,24 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=3)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--resume", action="store_true", default=False)
+    # Optional one-switch Fork-GRPO configuration (all OFF by default for exact baseline parity)
+    ap.add_argument("--enable-fork", action="store_true", default=False)
+    ap.add_argument("--fork-strategy", default="auto",
+                    choices=["auto", "rescue_only", "milestone", "rollback", "both"])
+    ap.add_argument("--fork-group-size", type=int, default=0,
+                    help="Number of branches per fork trigger (0: same as --group-size).")
+    ap.add_argument("--fork-temp", type=float, default=None,
+                    help="Override fork temperature (default: 0.7 forward, 0.9 rollback).")
+    ap.add_argument("--fork-min-rem", type=int, default=150,
+                    help="Raw min remaining step budget (auto-scaled to 35%% of horizon).")
+    ap.add_argument("--fork-on-sparse", dest="fork_on_sparse", action="store_true", default=True)
+    ap.add_argument("--no-fork-on-sparse", dest="fork_on_sparse", action="store_false")
+    ap.add_argument("--fork-dense-reward", action="store_true", default=False,
+                    help="Optional remaining-step efficiency tie-breaker on forked groups.")
     args = ap.parse_args()
 
-    root = Path("/pfs/slfan/SIDAZHU/MiniRUA")
+    eff_fork_k = int(args.fork_group_size) if int(args.fork_group_size) > 0 else int(args.group_size)
+    root = Path(os.environ.get("MINIRUA_ROOT", Path(__file__).resolve().parents[2]))
     harness_py = str(root / "work/envs/harness/bin/python")
     libero_py = str(root / "work/envs/libero/bin/python")
     mesa_dir = str(root / "work/envs/mesa")
@@ -729,12 +957,21 @@ def main() -> None:
     )
 
     metrics_path = args.run_dir / "metrics.jsonl"
+    fork_tracker = ForkStatsTracker(args.run_dir)
+    if args.enable_fork:
+        print(
+            f"[Trainer] Fork-GRPO ENABLED: strategy={args.fork_strategy}, fork_group_size={eff_fork_k}, "
+            f"fork_temp={args.fork_temp}, fork_min_rem={args.fork_min_rem}, "
+            f"fork_on_sparse={args.fork_on_sparse}, fork_dense_reward={args.fork_dense_reward}",
+            flush=True,
+        )
     history: list[dict[str, Any]] = []
     active_model = "fast-rua-4b"
     prev_lora_name: str | None = None
     start_step = 0
 
     if args.resume and metrics_path.exists():
+        fork_tracker.load_if_exists()
         for line in metrics_path.read_text().splitlines():
             line = line.strip()
             if line:
@@ -816,10 +1053,13 @@ def main() -> None:
         set_gateway_config(args.gw_url, model=active_model, temperature=0.7, records_dir=roll_gw)
 
         all_eps: list[dict[str, Any]] = []
-        valid_groups_data: list[tuple[tuple[str, int, str], list[dict[str, Any]], np.ndarray]] = []
+        valid_groups_data: list[tuple[tuple[str, int, str], list[dict[str, Any]], np.ndarray, int, str | None]] = []
         used_keys_this_step: set[tuple[str, int, str]] = set()
+        step_snap_files: list[str] = []
         gen_batches = 0
         total_gen_groups = 0
+        if args.enable_fork:
+            fork_tracker.start_step(step)
 
         for gen_batch in range(args.max_gen_batches):
             if len(valid_groups_data) >= args.target_valid_groups:
@@ -841,34 +1081,58 @@ def main() -> None:
                 for g_idx, task, seed, h_turns, keep_start, w_tag in batch_specs:
                     for m_idx in range(args.group_size):
                         ep_tag = f"b{gen_batch}_g{g_idx}_{w_tag}_m{m_idx}_{task}_s{seed}"
-                        fut = pool.submit(
-                            run_one_episode, root, harness_py, libero_py, mesa_dir,
-                            sam3_urls[(g_idx * args.group_size + m_idx) % len(sam3_urls)], args.geo3d_url, args.depth_source, args.gw_url, active_model,
-                            task, seed, ep_tag, roll_eps, args.max_turns,
-                            args.memory_mode, h_turns, keep_start, args.max_tokens,
-                        )
+                        sam_u = sam3_urls[(g_idx * args.group_size + m_idx) % len(sam3_urls)]
+                        if args.enable_fork:
+                            fut = pool.submit(
+                                run_fork_root_episode, root, harness_py, libero_py, mesa_dir,
+                                sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                                task, seed, ep_tag, roll_eps, args.max_turns,
+                                args.memory_mode, h_turns, keep_start, args.max_tokens,
+                                args.fork_min_rem, 0.7,
+                            )
+                        else:
+                            fut = pool.submit(
+                                run_one_episode, root, harness_py, libero_py, mesa_dir,
+                                sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                                task, seed, ep_tag, roll_eps, args.max_turns,
+                                args.memory_mode, h_turns, keep_start, args.max_tokens,
+                            )
                         fut_to_g[fut] = g_idx
                 for fut in as_completed(fut_to_g):
                     batch_groups[fut_to_g[fut]].append(fut.result())
 
-            for (g_idx, task, seed, _h_turns, _keep_start, w_tag), g in zip(batch_specs, batch_groups):
+            for (g_idx, task, seed, h_turns, keep_start, w_tag), g in zip(batch_specs, batch_groups):
                 total_gen_groups += 1
                 all_eps.extend(g)
+                if args.enable_fork:
+                    for r in g:
+                        sf = r.get("snap_file")
+                        if sf:
+                            step_snap_files.append(str(sf))
                 # Filter out infrastructure failures so timeouts/400s are not treated as 0.0 physics failures
                 clean_g = [r for r in g if r.get("end") not in ("timeout", "gateway_error")]
                 infra_drop = len(g) - len(clean_g)
                 key = (task, seed, w_tag)
                 if len(clean_g) < max(2, len(g) // 2):
                     status_str = f"DROPPED_INFRA (clean={len(clean_g)}/{len(g)}, infra_drop={infra_drop})"
+                    print(
+                        f"[DAPO] Step {step} batch {gen_batch}: {w_tag} {task}_s{seed} -> {status_str} | "
+                        f"valid={len(valid_groups_data)}/{args.target_valid_groups} "
+                        f"(total_gen_groups={total_gen_groups}, downweighted={sampler.downweighted_count}, "
+                        f"skipped={sampler.skipped_total})",
+                        flush=True,
+                    )
+                    continue
+
+                rewards = np.array([1.0 if r["success"] else 0.0 for r in clean_g], dtype=np.float32)
+                sampler.observe(key, rewards)
+                root_ok = int(rewards.sum())
+                std = float(np.std(rewards))
+                if std >= 1e-6:
+                    valid_groups_data.append((key, clean_g, rewards, 0, None))
+                    status_str = f"KEPT (ok={root_ok}/{len(rewards)}, infra_drop={infra_drop})"
                 else:
-                    rewards = np.array([1.0 if r["success"] else 0.0 for r in clean_g], dtype=np.float32)
-                    sampler.observe(key, rewards)
-                    std = float(np.std(rewards))
-                    if std >= 1e-6:
-                        valid_groups_data.append((key, clean_g, rewards))
-                        status_str = f"KEPT (ok={int(rewards.sum())}/{len(rewards)}, infra_drop={infra_drop})"
-                    else:
-                        status_str = f"FILTERED (ok={int(rewards.sum())}/{len(rewards)}, infra_drop={infra_drop})"
+                    status_str = f"FILTERED (ok={root_ok}/{len(rewards)}, infra_drop={infra_drop})"
                 print(
                     f"[DAPO] Step {step} batch {gen_batch}: {w_tag} {task}_s{seed} -> {status_str} | "
                     f"valid={len(valid_groups_data)}/{args.target_valid_groups} "
@@ -876,6 +1140,108 @@ def main() -> None:
                     f"skipped={sampler.skipped_total})",
                     flush=True,
                 )
+
+                if not args.enable_fork:
+                    continue
+
+                horizon = max((int(r.get("horizon") or 520) for r in clean_g), default=520)
+                fork_cands: list[dict[str, Any]] = []
+                if root_ok == 0:
+                    strat = "both" if args.fork_strategy in ("auto", "rescue_only") else args.fork_strategy
+                    fork_cands = select_fork_candidates_from_meta(
+                        clean_g,
+                        horizon=horizon,
+                        min_remaining_steps=args.fork_min_rem,
+                        fork_strategy=strat,
+                        base_temp=0.7,
+                        fork_temp=args.fork_temp,
+                    )[:2]
+                elif (
+                    0 < root_ok <= max(1, len(rewards) // 4)
+                    and args.fork_on_sparse
+                    and args.fork_strategy != "rescue_only"
+                    and len(valid_groups_data) < args.target_valid_groups
+                ):
+                    fork_cands = select_fork_candidates_from_meta(
+                        clean_g,
+                        horizon=horizon,
+                        min_remaining_steps=args.fork_min_rem,
+                        fork_strategy="milestone",
+                        base_temp=0.7,
+                        fork_temp=args.fork_temp,
+                    )[:1]
+
+                for c_idx, cand in enumerate(fork_cands):
+                    tf0 = time.monotonic()
+                    fork_g: list[dict[str, Any]] = []
+                    with ThreadPoolExecutor(max_workers=args.rollout_workers) as fpool:
+                        ffuts = []
+                        for fm_idx in range(eff_fork_k):
+                            f_tag = f"b{gen_batch}_g{g_idx}_{w_tag}_fk{c_idx}_{cand['kind'][0]}_m{fm_idx}_{task}_s{seed}"
+                            sam_u = sam3_urls[(g_idx * eff_fork_k + fm_idx) % len(sam3_urls)]
+                            ffuts.append(fpool.submit(
+                                run_fork_branch_episode, root, harness_py, libero_py, mesa_dir,
+                                sam_u, args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                                task, seed, f_tag, roll_eps, args.max_turns,
+                                cand["snap_file"], cand["snap_key"], float(cand["temperature"]),
+                                args.memory_mode, h_turns, keep_start, args.max_tokens, args.fork_min_rem,
+                            ))
+                        for ff in as_completed(ffuts):
+                            fork_g.append(ff.result())
+                    dt_fork = time.monotonic() - tf0
+                    all_eps.extend(fork_g)
+                    f_clean = [r for r in fork_g if r.get("end") not in ("timeout", "gateway_error")]
+                    f_ok = sum(1 for r in f_clean if r["success"])
+                    if len(f_clean) >= max(2, len(fork_g) // 2):
+                        if args.fork_dense_reward:
+                            f_rew = np.array(
+                                compute_efficiency_rewards(f_clean, horizon=horizon, fork_step=int(cand["step"])),
+                                dtype=np.float32,
+                            )
+                        else:
+                            f_rew = np.array([1.0 if r["success"] else 0.0 for r in f_clean], dtype=np.float32)
+                        f_valid = float(np.std(f_rew)) >= 1e-6
+                    else:
+                        f_rew = np.zeros(0, dtype=np.float32)
+                        f_valid = False
+
+                    cat = fork_tracker.record_trigger(
+                        step=step,
+                        task=task,
+                        seed=seed,
+                        w_tag=w_tag,
+                        root_ok=root_ok,
+                        root_n=len(rewards),
+                        candidate=cand,
+                        fork_ok=f_ok,
+                        fork_n=len(f_clean),
+                        fork_valid=f_valid,
+                        elapsed_s=dt_fork,
+                    )
+                    tag_lbl = "RESCUED" if (root_ok == 0 and f_valid) else ("FORWARD" if root_ok > 0 and f_valid else "NO_VAR")
+                    print(
+                        f"[Fork-GRPO {tag_lbl}] Step {step}: {task}_s{seed} cat={cat} "
+                        f"reason={cand['reason']} turn={cand['turn']} step={cand['step']} temp={cand['temperature']} -> "
+                        f"ok={f_ok}/{len(f_clean)} (valid={f_valid}, {dt_fork:.1f}s)",
+                        flush=True,
+                    )
+                    if f_valid:
+                        valid_groups_data.append((key, f_clean, f_rew, int(cand["turn"]), cat))
+                        if root_ok == 0:
+                            break  # dead group already rescued; skip secondary candidate
+
+        if args.enable_fork:
+            for sf in set(step_snap_files):
+                try:
+                    Path(sf).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            fork_step_stats = fork_tracker.finish_step()
+        else:
+            fork_step_stats = {
+                "triggers": 0, "valid": 0, "rescued": 0,
+                "forward": 0, "forward_valid": 0, "seconds": 0.0, "by_category": {},
+            }
 
         (roll_dir / "summary.json").write_text(json.dumps(all_eps, indent=2) + "\n")
         train_ok = sum(1 for r in all_eps if r["success"])
@@ -892,19 +1258,24 @@ def main() -> None:
         selected_groups = valid_groups_data[: args.target_valid_groups]
         valid_groups = len(selected_groups)
         used_trajs = 0
-        traj_items: list[tuple[dict[str, torch.Tensor], torch.Tensor, float]] = []
+        traj_items: list[tuple[dict[str, torch.Tensor], torch.Tensor, float, str | None]] = []
 
-        for _key, g, rewards in selected_groups:
+        for _key, g, rewards, fork_turn, fork_cat in selected_groups:
             std = float(np.std(rewards))
             mean_r = float(np.mean(rewards))
             for r, rew in zip(g, rewards):
                 adv = float((rew - mean_r) / (std + 1e-6))
                 if abs(adv) < 1e-6:
                     continue
-                built = build_trajectory_inputs(processor, roll_gw / r["ep_tag"], args.max_seq_len)
+                built = build_trajectory_inputs(
+                    processor,
+                    roll_gw / r["ep_tag"],
+                    args.max_seq_len,
+                    prefix_mask_turns=int(fork_turn),
+                )
                 if built is not None:
                     inputs, mask = built
-                    traj_items.append((inputs, mask, adv))
+                    traj_items.append((inputs, mask, adv, fork_cat))
 
         total_loss_val = 0.0
         grad_norm_val = 0.0
@@ -913,19 +1284,22 @@ def main() -> None:
             torch.cuda.reset_peak_memory_stats(device)
         if traj_items:
             scale = 1.0 / len(traj_items)
-            for inputs, mask, adv in traj_items:
+            for inputs, mask, adv, fork_cat in traj_items:
                 loss, n_tok = compute_trajectory_loss(model, inputs, mask, adv, device)
                 if n_tok > 0:
                     scaled = loss * scale
                     scaled.backward()
                     total_loss_val += float(scaled.item())
                     used_trajs += 1
+                    fork_tracker.record_trajs_used(fork_cat, 1)
             grad_norm_val = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             if torch.cuda.is_available():
                 peak_vram_gb = float(torch.cuda.max_memory_allocated(device) / (1024 ** 3))
             torch.cuda.empty_cache()
+        if args.enable_fork:
+            fork_tracker.save()
 
         # 4. Save checkpoint & hot-load LoRA into vLLM for next step
         next_step_tag = f"step_{step + 1:04d}"
@@ -949,6 +1323,14 @@ def main() -> None:
             "total_gen_groups": total_gen_groups,
             "gen_batches": gen_batches,
             "used_trajs": used_trajs,
+            "fork_enabled": bool(args.enable_fork),
+            "fork_triggers": int(fork_step_stats["triggers"]),
+            "fork_valid": int(fork_step_stats["valid"]),
+            "fork_rescued": int(fork_step_stats["rescued"]),
+            "fork_forward": int(fork_step_stats["forward"]),
+            "fork_forward_valid": int(fork_step_stats["forward_valid"]),
+            "fork_seconds": float(fork_step_stats["seconds"]),
+            "fork_by_category": fork_step_stats["by_category"],
             "downweighted_states": sampler.downweighted_count,
             "skipped_total": sampler.skipped_total,
             "recoveries_total": sampler.recoveries_total,
@@ -961,7 +1343,7 @@ def main() -> None:
         history.append(row)
         with metrics_path.open("a") as f:
             f.write(json.dumps(row) + "\n")
-        write_progress_md(args.run_dir, args.run_title, history)
+        write_progress_md(args.run_dir, args.run_title, history, fork_tracker=fork_tracker, fork_enabled=args.enable_fork)
         print(
             f"[Update {step_tag}] valid={valid_groups}/{total_gen_groups} (batches={gen_batches}), "
             f"used_trajs={used_trajs}, loss={total_loss_val:.4f}, grad_norm={grad_norm_val:.3f}, "
@@ -1033,7 +1415,7 @@ def main() -> None:
         history.append(final_row)
         with metrics_path.open("a") as f:
             f.write(json.dumps(final_row) + "\n")
-        write_progress_md(args.run_dir, args.run_title, history)
+        write_progress_md(args.run_dir, args.run_title, history, fork_tracker=fork_tracker, fork_enabled=args.enable_fork)
         print(
             f"[Final Val {final_tag}] K=2={k2_ok}/{len(k2_res)} ({val_metrics['val_k2_success']:.1%}) | "
             f"full={full_ok}/{len(full_res)} ({val_metrics['val_full_success']:.1%}) | "
