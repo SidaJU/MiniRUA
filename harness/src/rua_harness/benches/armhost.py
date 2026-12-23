@@ -13,6 +13,7 @@ advice its notes give, and adds what its robot has besides the arm (RoboCasa: th
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any, Callable
 
@@ -235,6 +236,61 @@ class ArmHost:
         self._views: tuple[int | None, dict[str, DepthView]] | None = None
         if scene is not None:
             scene.bind(self.views, hand=self._tcp)
+
+    # -- branching snapshots -----------------------------------------------------------------------
+    def snapshot(self) -> dict[str, Any]:
+        """Capture mutable host state + perception state for deterministic branching/forking rollouts."""
+        snap: dict[str, Any] = {
+            "proprio": copy.deepcopy(self.proprio),
+            "asked": copy.deepcopy(self.asked),
+            "grip_goal": float(self.grip_goal),
+            "holding": self.holding,
+            "held_width": self.held_width,
+            "grasp_width": self.grasp_width,
+            "carry_width": self.carry_width,
+            "slip_stopped": bool(self.slip_stopped),
+            "slip_limit": self.slip_limit,
+            "hold_gap": self.hold_gap,
+            "dropped": bool(self.dropped),
+            "swung": copy.deepcopy(self.swung),
+            "scene": self.scene.snapshot() if self.scene is not None and hasattr(self.scene, "snapshot") else None,
+            "scene_memory": (
+                copy.deepcopy(self.scene_memory)
+                if hasattr(self, "scene_memory") and self.scene_memory is not None
+                else None
+            ),
+            "gs_stats_cache": copy.deepcopy(self._gs_stats_cache),
+        }
+        if hasattr(self, "_mem_start"):
+            snap["mem_start"] = copy.deepcopy(self._mem_start)
+        return snap
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        """Restore mutable host state captured by :meth:`snapshot` and invalidate observation caches."""
+        self.proprio = copy.deepcopy(snap["proprio"])
+        self.asked = copy.deepcopy(snap["asked"])
+        self.grip_goal = float(snap["grip_goal"])
+        self.holding = snap["holding"]
+        self.held_width = snap["held_width"]
+        self.grasp_width = snap["grasp_width"]
+        self.carry_width = snap["carry_width"]
+        self.slip_stopped = bool(snap["slip_stopped"])
+        self.slip_limit = snap["slip_limit"]
+        self.hold_gap = snap["hold_gap"]
+        self.dropped = bool(snap["dropped"])
+        self.swung = copy.deepcopy(snap["swung"])
+        # Always invalidate cached views/normals/depth confidence so the next observation re-renders.
+        self._views = None
+        self._normals.clear()
+        self._depth_conf.clear()
+        if self.scene is not None and snap.get("scene") is not None and hasattr(self.scene, "restore"):
+            self.scene.restore(snap["scene"])
+        if snap.get("scene_memory") is not None:
+            self.scene_memory = copy.deepcopy(snap["scene_memory"])
+        if "gs_stats_cache" in snap:
+            self._gs_stats_cache = copy.deepcopy(snap["gs_stats_cache"])
+        if "mem_start" in snap:
+            self._mem_start = copy.deepcopy(snap["mem_start"])
 
     # -- dispatch ----------------------------------------------------------------------------------
     def dispatch(self, name: str, args: tuple, kwargs: dict) -> Any:

@@ -1,0 +1,1048 @@
+"""LIBERO 4-suite Official Baseline Online GRPO (2x A100-40GB default).
+
+Supports:
+- --memory-mode none|dual|spatial|episodic
+- --mix-k2: 50% K=2 truncated window + 50% full history during RL training
+- Dual held-out validation on every eval step (all 10 LIBERO-10 tasks at seed 20 under both K=2 and full)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
+import json
+import math
+import os
+from pathlib import Path
+import random
+import subprocess
+import time
+from typing import Any
+
+import httpx
+import numpy as np
+from PIL import Image
+from safetensors.torch import load_file, save_file
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoProcessor, Qwen3_5ForConditionalGeneration
+
+
+TARGET_MODULES = ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj")
+
+
+class LoRALinear(nn.Module):
+    """Lightweight pure-PyTorch LoRA wrapper exporting standard PEFT safetensors."""
+
+    def __init__(self, base: nn.Linear, rank: int = 16, alpha: int = 32):
+        super().__init__()
+        self.base = base
+        self.rank = rank
+        self.scaling = alpha / rank
+        self.lora_A = nn.Parameter(
+            torch.empty(rank, base.in_features, device=base.weight.device, dtype=torch.float32)
+        )
+        self.lora_B = nn.Parameter(
+            torch.zeros(base.out_features, rank, device=base.weight.device, dtype=torch.float32)
+        )
+        nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.base(x)
+        # Keep LoRA master weights in fp32, but run matmul in x's dtype (bf16) to avoid fp32 activation OOM on long trajectories
+        delta = F.linear(F.linear(x, self.lora_A.to(x.dtype)), self.lora_B.to(x.dtype)) * self.scaling
+        return out + delta.to(out.dtype)
+
+
+def inject_lora(model: nn.Module, rank: int = 16, alpha: int = 32) -> list[str]:
+    """Freeze base model and inject LoRA into language_model linear layers."""
+    for p in model.parameters():
+        p.requires_grad_(False)
+
+    replaced: list[str] = []
+    targets: list[tuple[nn.Module, str, nn.Linear, str]] = []
+    for full_name, mod in model.named_modules():
+        if not full_name.startswith("model.language_model.layers."):
+            continue
+        leaf = full_name.rsplit(".", 1)[-1]
+        if leaf in TARGET_MODULES and isinstance(mod, nn.Linear):
+            parent_name = full_name.rsplit(".", 1)[0]
+            parent = model.get_submodule(parent_name)
+            targets.append((parent, leaf, mod, full_name))
+
+    for parent, leaf, mod, full_name in targets:
+        setattr(parent, leaf, LoRALinear(mod, rank=rank, alpha=alpha))
+        replaced.append(full_name)
+    return replaced
+
+
+def save_peft_lora(model: nn.Module, save_dir: Path, rank: int = 16, alpha: int = 32) -> None:
+    """Save LoRA weights in HuggingFace PEFT format compatible with vLLM."""
+    save_dir.mkdir(parents=True, exist_ok=True)
+    tensors: dict[str, torch.Tensor] = {}
+    for name, mod in model.named_modules():
+        if isinstance(mod, LoRALinear):
+            prefix = f"base_model.model.{name}"
+            tensors[f"{prefix}.lora_A.weight"] = mod.lora_A.detach().to("cpu", dtype=torch.bfloat16).contiguous()
+            tensors[f"{prefix}.lora_B.weight"] = mod.lora_B.detach().to("cpu", dtype=torch.bfloat16).contiguous()
+    save_file(tensors, str(save_dir / "adapter_model.safetensors"))
+    cfg = {
+        "peft_type": "LORA",
+        "task_type": "CAUSAL_LM",
+        "r": rank,
+        "lora_alpha": alpha,
+        "lora_dropout": 0.0,
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "target_modules": list(TARGET_MODULES),
+        "base_model_name_or_path": "",
+    }
+    (save_dir / "adapter_config.json").write_text(json.dumps(cfg, indent=2) + "\n")
+
+
+def load_peft_lora(model: nn.Module, load_dir: Path) -> int:
+    """Load saved PEFT LoRA weights back into LoRALinear modules in-place."""
+    adapter_path = load_dir / "adapter_model.safetensors"
+    tensors = load_file(str(adapter_path), device="cpu")
+    loaded = 0
+    for name, mod in model.named_modules():
+        if isinstance(mod, LoRALinear):
+            prefix = f"base_model.model.{name}"
+            key_a = f"{prefix}.lora_A.weight"
+            key_b = f"{prefix}.lora_B.weight"
+            if key_a not in tensors or key_b not in tensors:
+                raise KeyError(f"Missing LoRA keys for {name} in {adapter_path}")
+            mod.lora_A.data.copy_(tensors[key_a].to(device=mod.lora_A.device, dtype=mod.lora_A.dtype))
+            mod.lora_B.data.copy_(tensors[key_b].to(device=mod.lora_B.device, dtype=mod.lora_B.dtype))
+            loaded += 1
+    if loaded == 0:
+        raise RuntimeError(f"Loaded 0 LoRA modules from {adapter_path}")
+    return loaded
+
+
+def load_lora_into_vllm(vllm_base: str, lora_name: str, lora_path: Path, prev_name: str | None = None) -> None:
+    """Hot-load new LoRA adapter into running vLLM server and unload previous one."""
+    with httpx.Client(trust_env=False, timeout=60.0) as client:
+        resp = client.post(
+            f"{vllm_base}/v1/load_lora_adapter",
+            json={"lora_name": lora_name, "lora_path": str(lora_path)},
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"vLLM load_lora_adapter failed ({resp.status_code}): {resp.text}")
+        if prev_name and prev_name != lora_name:
+            client.post(f"{vllm_base}/v1/unload_lora_adapter", json={"lora_name": prev_name})
+
+
+def set_gateway_config(gw_base: str, *, model: str, temperature: float, records_dir: Path) -> None:
+    with httpx.Client(trust_env=False, timeout=15.0) as client:
+        resp = client.post(
+            f"{gw_base}/_admin/config",
+            json={"model": model, "temperature": temperature, "records_dir": str(records_dir)},
+        )
+        resp.raise_for_status()
+
+
+def run_one_episode(
+    root: Path,
+    harness_python: str,
+    libero_python: str,
+    mesa_dir: str,
+    sam3_url: str,
+    geo3d_url: str,
+    depth_source: str,
+    gw_base: str,
+    model_name: str,
+    task: str,
+    seed: int,
+    ep_tag: str,
+    ep_out_dir: Path,
+    max_turns: int,
+    memory_mode: str = "none",
+    history_turns: int = 0,
+    keep_start_pictures: bool = True,
+    max_tokens: int = 2048,
+) -> dict[str, Any]:
+    """Execute one LIBERO episode via rua_harness.benches.run and return parsed summary."""
+    ep_out_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env.update({
+        "CUDA_VISIBLE_DEVICES": "",
+        "MUJOCO_EGL_DEVICE_ID": "0",
+        "LD_LIBRARY_PATH": f"{mesa_dir}/lib",
+        "RUA_HARNESS_CPU_RENDER": "1",
+        "__EGL_VENDOR_LIBRARY_FILENAMES": f"{mesa_dir}/share/glvnd/egl_vendor.d/50_mesa.json",
+        "LIBGL_DRIVERS_PATH": f"{mesa_dir}/lib/dri",
+        "GALLIUM_DRIVER": "llvmpipe",
+        "LIBGL_ALWAYS_SOFTWARE": "1",
+        "PYTHONPATH": str(root / "harness/src"),
+        "OPENAI_API_KEY": "dummy",
+        "PYTHONNOUSERSITE": "1",
+    })
+    ep_record_root = ep_out_dir / ep_tag
+    ep_record_root.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        harness_python, "-m", "rua_harness.benches.run",
+        "--bench", "libero",
+        "--task", task,
+        "--seed", str(seed),
+        "--profile", "libero",
+        "--python", libero_python,
+        "--out", str(ep_record_root),
+        "--set", f"api_base={gw_base}/ep/{ep_tag}/v1",
+        "--set", f"model={model_name}",
+        "--set", "responses=false",
+        "--set", "stream=false",
+        "--set", f"max_turns={max_turns}",
+        "--set", f"max_tokens={max_tokens}",
+        "--set", f"sam3_url={sam3_url}",
+        "--set", f"depth_source={depth_source}",
+        "--set", "api_key_file=",
+    ]
+    if geo3d_url:
+        cmd.extend(["--set", f"geo3d_url={geo3d_url}"])
+    if memory_mode != "none":
+        cmd.extend(["--set", f"memory_mode={memory_mode}"])
+    if history_turns > 0:
+        cmd.extend([
+            "--set", f"history_turns={history_turns}",
+            "--set", f"keep_start_pictures={'true' if keep_start_pictures else 'false'}",
+        ])
+
+    t0 = time.monotonic()
+    summary: dict[str, Any] = {
+        "ep_tag": ep_tag,
+        "task": task,
+        "seed": seed,
+        "history_turns": history_turns,
+        "memory_mode": memory_mode,
+        "success": False,
+        "turns": 0,
+        "end": "error",
+        "seconds": 0.0,
+        "record": None,
+        "errors": [],
+    }
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        summary["end"] = "timeout"
+        summary["seconds"] = round(time.monotonic() - t0, 2)
+        summary["errors"] = ["timeout after 900s"]
+        return summary
+    dt = time.monotonic() - t0
+    summary["seconds"] = round(dt, 2)
+    for line in reversed(proc.stdout.strip().splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                parsed = json.loads(line)
+                summary.update(parsed)
+                summary["seconds"] = round(dt, 2)
+                break
+            except Exception:
+                pass
+    if proc.returncode != 0 and not summary["errors"]:
+        summary["errors"] = [f"rc={proc.returncode}: {proc.stderr[-400:]}"]
+    return summary
+
+
+def decode_data_url_image(url: str) -> Image.Image:
+    _, b64 = url.split(",", 1)
+    return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
+
+
+def convert_openai_messages_to_hf(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Convert OpenAI chat completions messages (including images and tool_calls) to HF processor messages."""
+    hf_msgs: list[dict[str, Any]] = []
+    for msg in messages:
+        role = msg["role"]
+        content = msg.get("content")
+        out: dict[str, Any] = {"role": role}
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if item.get("type") == "text":
+                    parts.append({"type": "text", "text": item.get("text", "")})
+                elif item.get("type") == "image_url":
+                    url = item["image_url"]["url"]
+                    parts.append({"type": "image", "image": decode_data_url_image(url)})
+            out["content"] = parts
+        else:
+            out["content"] = content or ""
+
+        if msg.get("tool_calls"):
+            parsed_calls = []
+            for tc in msg["tool_calls"]:
+                tc_copy = json.loads(json.dumps(tc))
+                fn = tc_copy.get("function") or {}
+                if isinstance(fn.get("arguments"), str):
+                    try:
+                        fn["arguments"] = json.loads(fn["arguments"])
+                    except Exception:
+                        fn["arguments"] = {"raw": fn["arguments"]}
+                parsed_calls.append(tc_copy)
+            out["tool_calls"] = parsed_calls
+        hf_msgs.append(out)
+    return hf_msgs
+
+
+def _split_message_turns(messages: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[list[dict[str, Any]]]]:
+    """Split conversation into (header=[system, task_card], list_of_turns) where each turn starts at assistant."""
+    header: list[dict[str, Any]] = []
+    turns: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    seen_assistant = False
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            if cur:
+                turns.append(cur)
+            cur = [msg]
+            seen_assistant = True
+        elif not seen_assistant:
+            header.append(msg)
+        else:
+            cur.append(msg)
+    if cur:
+        turns.append(cur)
+    return header, turns
+
+
+def build_trajectory_inputs(
+    processor: Any,
+    gw_ep_dir: Path,
+    max_seq_len: int,
+) -> tuple[dict[str, torch.Tensor], torch.Tensor] | None:
+    """Reconstruct multi-turn trajectory (preserving tool_calls & tail turns within max_seq_len) and build mask."""
+    if not gw_ep_dir.exists():
+        return None
+    turn_dirs = sorted([d for d in gw_ep_dir.iterdir() if d.is_dir() and d.name.isdigit()])
+    if not turn_dirs:
+        return None
+    last_turn = turn_dirs[-1]
+    req_path = last_turn / "request.json"
+    resp_path = last_turn / "response.json"
+    if not req_path.exists() or not resp_path.exists():
+        return None
+
+    req = json.loads(req_path.read_text())
+    resp = json.loads(resp_path.read_text())
+    choices = resp.get("choices") or []
+    if not choices:
+        return None
+    last_assistant = choices[0].get("message") or {}
+    if not (last_assistant.get("content") or last_assistant.get("tool_calls")):
+        return None
+
+    usage = resp.get("usage") or {}
+    vllm_prompt_tokens = usage.get("prompt_tokens")
+
+    tools = req.get("tools")
+    messages = list(req["messages"])
+    messages.append(last_assistant)
+    header, turns = _split_message_turns(messages)
+    if not turns:
+        return None
+
+    # Runtime token-consistency check against vLLM usage.prompt_tokens on the exact wire request
+    if isinstance(vllm_prompt_tokens, int) and vllm_prompt_tokens > 0:
+        try:
+            hf_req_only = convert_openai_messages_to_hf(list(req["messages"]))
+            req_check = processor.apply_chat_template(
+                hf_req_only,
+                tools=tools,
+                tokenize=True,
+                enable_thinking=False,
+                add_generation_prompt=True,
+                return_dict=True,
+                return_tensors="pt",
+            )
+            retok_prompt = int(req_check["input_ids"][0].numel())
+            if retok_prompt != vllm_prompt_tokens:
+                print(
+                    f"[TokenCheck MISMATCH] {gw_ep_dir.name}: vllm_prompt={vllm_prompt_tokens} "
+                    f"vs hf_retok={retok_prompt} (diff={retok_prompt - vllm_prompt_tokens:+d}) -> SKIP",
+                    flush=True,
+                )
+                return None
+        except Exception as exc:
+            print(f"[TokenCheck WARN] {gw_ep_dir.name}: failed prompt check ({exc})", flush=True)
+
+    inputs = None
+    for k in range(len(turns), 0, -1):
+        cand_msgs = header + [m for t in turns[-k:] for m in t]
+        hf_msgs = convert_openai_messages_to_hf(cand_msgs)
+        cand_inputs = processor.apply_chat_template(
+            hf_msgs,
+            tools=tools,
+            tokenize=True,
+            enable_thinking=False,
+            return_dict=True,
+            return_tensors="pt",
+        )
+        if cand_inputs["input_ids"][0].numel() <= max_seq_len:
+            inputs = cand_inputs
+            break
+
+    if inputs is None:
+        return None
+
+    input_ids = inputs["input_ids"][0]
+    tok = processor.tokenizer
+    im_start = tok.convert_tokens_to_ids("<|im_start|>")
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+    prefix_ids = tok.encode("assistant\n<think>\n\n</think>\n\n", add_special_tokens=False)
+
+    ids_list = input_ids.tolist()
+    mask = torch.zeros_like(input_ids, dtype=torch.bool)
+    i = 0
+    n = len(ids_list)
+    plen = len(prefix_ids)
+    while i < n:
+        if ids_list[i] == im_start and ids_list[i + 1 : i + 1 + plen] == prefix_ids:
+            j = i + 1 + plen
+            while j < n and ids_list[j] != im_end:
+                mask[j] = True
+                j += 1
+            if j < n and ids_list[j] == im_end:
+                mask[j] = True
+                j += 1
+            i = j
+        else:
+            i += 1
+
+    if int(mask.sum().item()) == 0:
+        return None
+    # Verify assistant-turn mask coverage against actual <|im_start|>assistant headers
+    asst_hdr = tok.encode("assistant\n", add_special_tokens=False)
+    n_asst = sum(1 for idx in range(n - len(asst_hdr)) if ids_list[idx] == im_start and ids_list[idx + 1 : idx + 1 + len(asst_hdr)] == asst_hdr)
+    n_matched = sum(1 for idx in range(n - plen) if ids_list[idx] == im_start and ids_list[idx + 1 : idx + 1 + plen] == prefix_ids)
+    if n_asst > 0 and n_matched != n_asst:
+        print(
+            f"[TokenCheck MASK WARN] {gw_ep_dir.name}: matched {n_matched}/{n_asst} assistant turns -> SKIP",
+            flush=True,
+        )
+        return None
+    return dict(inputs), mask
+
+
+def _to_dev(obj: Any, dev: torch.device) -> Any:
+    if isinstance(obj, torch.Tensor):
+        return obj if obj.device == dev else obj.to(dev)
+    if isinstance(obj, tuple):
+        return tuple(_to_dev(x, dev) for x in obj)
+    if isinstance(obj, list):
+        return [_to_dev(x, dev) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _to_dev(v, dev) for k, v in obj.items()}
+    return obj
+
+
+def shard_model_two_gpus(model: nn.Module) -> tuple[torch.device, torch.device]:
+    """Split Qwen3_5ForConditionalGeneration evenly across cuda:0 and cuda:1."""
+    dev0 = torch.device("cuda:0")
+    dev1 = torch.device("cuda:1")
+    lm = model.model.language_model
+    n_layers = len(lm.layers)
+    split = n_layers // 2
+
+    model.model.visual.to(dev0)
+    lm.embed_tokens.to(dev0)
+    lm.rotary_emb.to(dev0)
+    for layer in lm.layers[:split]:
+        layer.to(dev0)
+
+    for layer in lm.layers[split:]:
+        layer.to(dev1)
+        layer.register_forward_pre_hook(
+            lambda _mod, args, kwargs: (_to_dev(args, dev1), _to_dev(kwargs, dev1)),
+            with_kwargs=True,
+        )
+    lm.norm.to(dev1)
+    model.lm_head.to(dev1)
+
+    print(
+        f"[Trainer] Sharded model across 2 GPUs: visual + layers[0:{split}] on cuda:0, "
+        f"layers[{split}:{n_layers}] + norm + lm_head on cuda:1",
+        flush=True,
+    )
+    return dev0, dev1
+
+
+def compute_trajectory_loss(
+    model: nn.Module,
+    inputs: dict[str, torch.Tensor],
+    assistant_mask: torch.Tensor,
+    advantage: float,
+    device: torch.device,
+) -> tuple[torch.Tensor, int]:
+    """Compute token-mean GRPO loss (-adv * logp) only on assistant tokens."""
+    in_dev = model.model.language_model.embed_tokens.weight.device
+    model_inputs = {
+        k: (v.to(in_dev) if isinstance(v, torch.Tensor) else v)
+        for k, v in inputs.items()
+    }
+    input_ids = model_inputs["input_ids"]
+    labels = input_ids[:, 1:]
+    if int(assistant_mask[1:].sum().item()) == 0:
+        return torch.zeros((), device=model.lm_head.weight.device), 0
+
+    outputs = model.model(**model_inputs, use_cache=False)
+    hidden = outputs.last_hidden_state[:, :-1, :][0]
+    hidden_dev = hidden.device
+    lm_dev = model.lm_head.weight.device
+
+    target_mask = assistant_mask[1:].to(hidden_dev)
+    n_tok = int(target_mask.sum().item())
+    if n_tok == 0:
+        return torch.zeros((), device=lm_dev), 0
+
+    sel_hidden = hidden[target_mask]
+    sel_labels = labels[0].to(hidden_dev)[target_mask].to(lm_dev)
+
+    chunk = 256
+    total_nll = torch.zeros((), device=lm_dev, dtype=torch.float32)
+    for start in range(0, n_tok, chunk):
+        h_c = sel_hidden[start : start + chunk].to(lm_dev)
+        l_c = sel_labels[start : start + chunk]
+        logits_c = model.lm_head(h_c).float()
+        total_nll = total_nll + F.cross_entropy(logits_c, l_c, reduction="sum")
+
+    loss = advantage * (total_nll / n_tok)
+    return loss, n_tok
+
+
+class InitialStateSampling:
+    """Official Fast-RUA style adaptive initial-state downweighting.
+
+    - Key: (task, seed, window_tag) where window_tag in {"k2", "full"}.
+    - An all-success group (all reward == 1.0) marks that state downweighted,
+      skipping it with `skip_probability` (default 0.8) on future draws.
+    - All-failure groups are NOT downweighted.
+    - Recovery probes: if a downweighted state is sampled (1 - skip_probability)
+      and produces >= `recovery_min_failures` failures for `recovery_groups`
+      consecutive groups, it is un-downweighted.
+    """
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        skip_probability: float = 0.8,
+        recovery_groups: int = 1,
+        recovery_min_failures: int = 2,
+        seed: int = 42,
+    ):
+        self.enabled = enabled
+        self.skip_probability = skip_probability
+        self.recovery_groups = recovery_groups
+        self.recovery_min_failures = recovery_min_failures
+        self.rng = random.Random(seed)
+        self.states: dict[tuple[str, int, str], dict[str, Any]] = {}
+        self.skipped_total = 0
+        self.recoveries_total = 0
+
+    @property
+    def downweighted_count(self) -> int:
+        return sum(1 for st in self.states.values() if st["downweighted"])
+
+    def accept(self, key: tuple[str, int, str]) -> bool:
+        if not self.enabled:
+            return True
+        st = self.states.get(key)
+        if st is not None and st["downweighted"] and self.rng.random() < self.skip_probability:
+            self.skipped_total += 1
+            return False
+        return True
+
+    def observe(self, key: tuple[str, int, str], rewards: list[float] | np.ndarray) -> None:
+        vals = [float(v) for v in rewards]
+        st = self.states.setdefault(key, {"judged": 0, "all_one": 0, "downweighted": False, "streak": 0})
+        st["judged"] += 1
+        if all(v == 1.0 for v in vals):
+            st["all_one"] += 1
+            st["downweighted"] = True
+            st["streak"] = 0
+        elif st["downweighted"]:
+            n_fail = sum(1 for v in vals if v != 1.0)
+            if n_fail >= self.recovery_min_failures:
+                st["streak"] += 1
+                if st["streak"] >= self.recovery_groups:
+                    st["downweighted"] = False
+                    st["streak"] = 0
+                    self.recoveries_total += 1
+            else:
+                st["streak"] = 0
+
+    def draw_candidate(
+        self,
+        pool: list[tuple[str, int]],
+        window_tag: str,
+        exclude_keys: set[tuple[str, int, str]],
+    ) -> tuple[str, int]:
+        candidates = [(t, s) for (t, s) in pool if (t, s, window_tag) not in exclude_keys]
+        if not candidates:
+            candidates = list(pool)
+        last = candidates[0]
+        for _ in range(64):
+            task, seed = self.rng.choice(candidates)
+            last = (task, seed)
+            if self.accept((task, seed, window_tag)):
+                return task, seed
+        return last
+
+
+def write_progress_md(run_dir: Path, title: str, history: list[dict[str, Any]]) -> None:
+    lines = [
+        f"# {title}",
+        "",
+        "| Step | Policy | Train Success | Valid / Gen Groups | Gen Batches | Used Trajs | Val K=2 | Val Full | Val Combined | Avg Turns | Loss | Grad Norm | DW/Skip | Step Time |",
+        "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for row in history:
+        if row.get("val_n"):
+            vk2 = f"{row['val_k2_success']:.1%} ({row['val_k2_ok']}/{row['val_k2_n']})"
+            vfull = f"{row['val_full_success']:.1%} ({row['val_full_ok']}/{row['val_full_n']})"
+            vcomb = f"{row['val_success']:.1%} ({row['val_ok']}/{row['val_n']})"
+        else:
+            vk2 = vfull = vcomb = "-"
+        lines.append(
+            f"| {row['step']} | `{row['policy']}` | "
+            f"{row['train_success']:.1%} ({row['train_ok']}/{row['train_n']}) | "
+            f"{row['valid_groups']}/{row['total_gen_groups']} | "
+            f"{row['gen_batches']} | {row['used_trajs']} | "
+            f"{vk2} | {vfull} | {vcomb} | {row['avg_turns']:.1f} | "
+            f"{row['loss']:.4f} | {row['grad_norm']:.3f} | "
+            f"{row['downweighted_states']}/{row['skipped_total']} | {row['step_seconds']:.1f}s |"
+        )
+    (run_dir / "progress.md").write_text("\n".join(lines) + "\n")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run-dir", type=Path, required=True)
+    ap.add_argument("--model-path", type=Path, required=True)
+    ap.add_argument("--run-title", default="LIBERO 4-Suite Official Baseline Online GRPO")
+    ap.add_argument("--suites", default="libero_spatial,libero_object,libero_goal,libero_10")
+    ap.add_argument("--train-seeds", type=int, default=10)  # official LEARN_SEEDS = 0..9
+    ap.add_argument("--val-seed", type=int, default=10)     # official VALIDATION_SEEDS = 10..19 (TEST_SEEDS = 20..29 untouched)
+    ap.add_argument("--eval-full-only", action="store_true", default=False)
+    ap.add_argument("--vllm-url", default="http://127.0.0.1:18090")
+    ap.add_argument("--gw-url", default="http://127.0.0.1:48720")
+    ap.add_argument("--sam3-url", default="http://127.0.0.1:18310")
+    ap.add_argument("--geo3d-url", default="")
+    ap.add_argument("--depth-source", default="sim", choices=["sim", "vggt", "gs"])
+    ap.add_argument("--memory-mode", default="none", choices=["none", "dual", "spatial", "episodic"])
+    ap.add_argument("--mix-k2", action="store_true", default=False)
+    ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--groups-per-step", type=int, default=2)
+    ap.add_argument("--target-valid-groups", type=int, default=3)
+    ap.add_argument("--max-gen-batches", type=int, default=4)
+    ap.add_argument("--initial-state-sampling", action="store_true", default=True)
+    ap.add_argument("--skip-prob", type=float, default=0.8)
+    ap.add_argument("--group-size", type=int, default=8)
+    ap.add_argument("--max-turns", type=int, default=35)
+    ap.add_argument("--max-tokens", type=int, default=2048)
+    ap.add_argument("--max-seq-len", type=int, default=47104)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--lora-rank", type=int, default=16)
+    ap.add_argument("--lora-alpha", type=int, default=32)
+    ap.add_argument("--rollout-workers", type=int, default=8)
+    ap.add_argument("--eval-every", type=int, default=3)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--resume", action="store_true", default=False)
+    args = ap.parse_args()
+
+    root = Path("/pfs/slfan/SIDAZHU/MiniRUA")
+    harness_py = str(root / "work/envs/harness/bin/python")
+    libero_py = str(root / "work/envs/libero/bin/python")
+    mesa_dir = str(root / "work/envs/mesa")
+
+    rng = random.Random(args.seed)
+    torch.manual_seed(args.seed)
+
+    device = torch.device("cuda:0")
+    n_gpus = torch.cuda.device_count()
+    gpu_names = ", ".join(torch.cuda.get_device_name(i) for i in range(n_gpus))
+    print(f"[Trainer] Loading {args.model_path} on {n_gpus} GPU(s): {gpu_names}...", flush=True)
+    processor = AutoProcessor.from_pretrained(str(args.model_path))
+    model = Qwen3_5ForConditionalGeneration.from_pretrained(
+        str(args.model_path), dtype=torch.bfloat16, attn_implementation="sdpa"
+    )
+    if n_gpus >= 2:
+        device, _ = shard_model_two_gpus(model)
+    else:
+        model = model.to(device)
+    model.train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+
+    replaced = inject_lora(model, rank=args.lora_rank, alpha=args.lora_alpha)
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    n_train = sum(p.numel() for p in trainable)
+    n_total = sum(p.numel() for p in model.parameters())
+    print(
+        f"[Trainer] Injected LoRA into {len(replaced)} layers: {n_train:,}/{n_total:,} trainable params "
+        f"({100.0 * n_train / n_total:.2f}%) | memory_mode={args.memory_mode} | mix_k2={args.mix_k2}",
+        flush=True,
+    )
+    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0)
+
+    sam3_urls = [u.strip() for u in str(args.sam3_url).split(",") if u.strip()]
+    if not sam3_urls:
+        sam3_urls = [args.sam3_url]
+    print(f"[Trainer] Using {len(sam3_urls)} SAM3 instance(s): {sam3_urls}", flush=True)
+
+    init_test_dir = args.run_dir / "ckpt" / "_init_test"
+    save_peft_lora(model, init_test_dir, rank=args.lora_rank, alpha=args.lora_alpha)
+    load_lora_into_vllm(args.vllm_url, "_init_test", init_test_dir)
+    with httpx.Client(trust_env=False, timeout=30.0) as _c:
+        _c.post(f"{args.vllm_url}/v1/unload_lora_adapter", json={"lora_name": "_init_test"})
+    print("[Trainer] vLLM runtime LoRA hot-loading self-test PASSED!", flush=True)
+
+    # Train pool: official LEARN_SEEDS = 0..9 across configured suites (default: 4 suites x 10 tasks x 10 seeds = 400 states)
+    suites = [s.strip() for s in str(args.suites).split(",") if s.strip()]
+    train_pool = [(f"{suite}_t{t}", s) for suite in suites for t in range(10) for s in range(args.train_seeds)]
+    # Held-out validation set from official VALIDATION_SEEDS (10..19); TEST_SEEDS (20..29) strictly reserved for final test
+    eval_full = [(f"{suite}_t{t}", args.val_seed, 0) for suite in suites for t in range(10)]
+    eval_k2 = [] if args.eval_full_only else [(f"{suite}_t{t}", args.val_seed, 2) for suite in suites for t in range(10)]
+    eval_all = eval_k2 + eval_full
+    print(
+        f"[Trainer] Suites={suites} | train_pool={len(train_pool)} states | "
+        f"val={len(eval_all)} eps (full={len(eval_full)}, k2={len(eval_k2)}, val_seed={args.val_seed})",
+        flush=True,
+    )
+
+    sampler = InitialStateSampling(
+        enabled=args.initial_state_sampling,
+        skip_probability=args.skip_prob,
+        recovery_groups=1,
+        recovery_min_failures=2,
+        seed=args.seed,
+    )
+    print(
+        f"[Trainer] DAPO filter_groups enabled: target_valid_groups={args.target_valid_groups}, "
+        f"max_gen_batches={args.max_gen_batches}, groups_per_batch={args.groups_per_step}, "
+        f"initial_state_sampling={args.initial_state_sampling} (skip_prob={args.skip_prob})",
+        flush=True,
+    )
+
+    metrics_path = args.run_dir / "metrics.jsonl"
+    history: list[dict[str, Any]] = []
+    active_model = "fast-rua-4b"
+    prev_lora_name: str | None = None
+    start_step = 0
+
+    if args.resume and metrics_path.exists():
+        for line in metrics_path.read_text().splitlines():
+            line = line.strip()
+            if line:
+                history.append(json.loads(line))
+        train_rows = [r for r in history if int(r.get("train_n", 0)) > 0]
+        if train_rows:
+            start_step = int(train_rows[-1]["step"]) + 1
+            resume_ckpt = args.run_dir / "ckpt" / f"step_{start_step:04d}"
+            n_loaded = load_peft_lora(model, resume_ckpt)
+            opt_state = torch.load(resume_ckpt / "optimizer.pt", map_location="cpu")
+            optimizer.load_state_dict(opt_state["optimizer"])
+            lora_name = f"lora_step_{start_step:04d}"
+            load_lora_into_vllm(args.vllm_url, lora_name, resume_ckpt)
+            active_model = lora_name
+            prev_lora_name = lora_name
+            sampler.rng = random.Random(args.seed + start_step * 997)
+            print(
+                f"[Trainer] RESUMED from step_{start_step:04d} "
+                f"({n_loaded} LoRA modules loaded, policy={active_model})",
+                flush=True,
+            )
+
+    for step in range(start_step, args.steps):
+        t_step = time.monotonic()
+        step_tag = f"step_{step:04d}"
+        print(f"\n========== {step_tag} (policy={active_model}) ==========", flush=True)
+
+        # 1. Held-out Validation (greedy temperature=0.0)
+        val_metrics: dict[str, Any] = {}
+        if args.eval_every > 0 and (step % args.eval_every == 0 or step == args.steps - 1):
+            eval_dir = args.run_dir / "eval" / step_tag
+            eval_gw = eval_dir / "gw_records"
+            eval_eps = eval_dir / "episodes"
+            set_gateway_config(args.gw_url, model=active_model, temperature=0.0, records_dir=eval_gw)
+            eval_results: list[dict[str, Any]] = []
+            with ThreadPoolExecutor(max_workers=args.rollout_workers) as pool:
+                futs = []
+                for idx, (task, seed, h_turns) in enumerate(eval_all):
+                    w_tag = "k2" if h_turns > 0 else "full"
+                    futs.append(pool.submit(
+                        run_one_episode, root, harness_py, libero_py, mesa_dir,
+                        sam3_urls[idx % len(sam3_urls)], args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                        task, seed, f"val_{idx:02d}_{w_tag}_{task}_s{seed}", eval_eps, args.max_turns,
+                        args.memory_mode, h_turns, (h_turns == 0), args.max_tokens,
+                    ))
+                for fut in as_completed(futs):
+                    eval_results.append(fut.result())
+
+            k2_res = [r for r in eval_results if r.get("history_turns", 0) > 0]
+            full_res = [r for r in eval_results if r.get("history_turns", 0) == 0]
+            k2_ok = sum(1 for r in k2_res if r["success"])
+            full_ok = sum(1 for r in full_res if r["success"])
+            val_ok = k2_ok + full_ok
+            val_n = len(eval_results)
+            val_metrics = {
+                "val_k2_success": k2_ok / max(1, len(k2_res)),
+                "val_k2_ok": k2_ok,
+                "val_k2_n": len(k2_res),
+                "val_full_success": full_ok / max(1, len(full_res)),
+                "val_full_ok": full_ok,
+                "val_full_n": len(full_res),
+                "val_success": val_ok / max(1, val_n),
+                "val_ok": val_ok,
+                "val_n": val_n,
+                "val_avg_turns": float(np.mean([r["turns"] for r in eval_results])),
+            }
+            (eval_dir / "summary.json").write_text(json.dumps(eval_results, indent=2) + "\n")
+            print(
+                f"[Val {step_tag}] K=2={k2_ok}/{len(k2_res)} ({val_metrics['val_k2_success']:.1%}) | "
+                f"full={full_ok}/{len(full_res)} ({val_metrics['val_full_success']:.1%}) | "
+                f"combined={val_ok}/{val_n} ({val_metrics['val_success']:.1%})",
+                flush=True,
+            )
+
+        # 2. Online Rollout with DAPO filter_groups refilling + InitialStateSampling
+        roll_dir = args.run_dir / "rollouts" / step_tag
+        roll_gw = roll_dir / "gw_records"
+        roll_eps = roll_dir / "episodes"
+        set_gateway_config(args.gw_url, model=active_model, temperature=0.7, records_dir=roll_gw)
+
+        all_eps: list[dict[str, Any]] = []
+        valid_groups_data: list[tuple[tuple[str, int, str], list[dict[str, Any]], np.ndarray]] = []
+        used_keys_this_step: set[tuple[str, int, str]] = set()
+        gen_batches = 0
+        total_gen_groups = 0
+
+        for gen_batch in range(args.max_gen_batches):
+            if len(valid_groups_data) >= args.target_valid_groups:
+                break
+            gen_batches += 1
+            batch_specs: list[tuple[int, str, int, int, bool, str]] = []
+            for g_idx in range(args.groups_per_step):
+                use_k2 = args.mix_k2 and (g_idx % 2 == 0)
+                h_turns = 2 if use_k2 else 0
+                keep_start = not use_k2
+                w_tag = "k2" if use_k2 else "full"
+                task, seed = sampler.draw_candidate(train_pool, w_tag, used_keys_this_step)
+                used_keys_this_step.add((task, seed, w_tag))
+                batch_specs.append((g_idx, task, seed, h_turns, keep_start, w_tag))
+
+            batch_groups: list[list[dict[str, Any]]] = [[] for _ in range(args.groups_per_step)]
+            with ThreadPoolExecutor(max_workers=args.rollout_workers) as pool:
+                fut_to_g = {}
+                for g_idx, task, seed, h_turns, keep_start, w_tag in batch_specs:
+                    for m_idx in range(args.group_size):
+                        ep_tag = f"b{gen_batch}_g{g_idx}_{w_tag}_m{m_idx}_{task}_s{seed}"
+                        fut = pool.submit(
+                            run_one_episode, root, harness_py, libero_py, mesa_dir,
+                            sam3_urls[(g_idx * args.group_size + m_idx) % len(sam3_urls)], args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                            task, seed, ep_tag, roll_eps, args.max_turns,
+                            args.memory_mode, h_turns, keep_start, args.max_tokens,
+                        )
+                        fut_to_g[fut] = g_idx
+                for fut in as_completed(fut_to_g):
+                    batch_groups[fut_to_g[fut]].append(fut.result())
+
+            for (g_idx, task, seed, _h_turns, _keep_start, w_tag), g in zip(batch_specs, batch_groups):
+                total_gen_groups += 1
+                all_eps.extend(g)
+                # Filter out infrastructure failures so timeouts/400s are not treated as 0.0 physics failures
+                clean_g = [r for r in g if r.get("end") not in ("timeout", "gateway_error")]
+                infra_drop = len(g) - len(clean_g)
+                key = (task, seed, w_tag)
+                if len(clean_g) < max(2, len(g) // 2):
+                    status_str = f"DROPPED_INFRA (clean={len(clean_g)}/{len(g)}, infra_drop={infra_drop})"
+                else:
+                    rewards = np.array([1.0 if r["success"] else 0.0 for r in clean_g], dtype=np.float32)
+                    sampler.observe(key, rewards)
+                    std = float(np.std(rewards))
+                    if std >= 1e-6:
+                        valid_groups_data.append((key, clean_g, rewards))
+                        status_str = f"KEPT (ok={int(rewards.sum())}/{len(rewards)}, infra_drop={infra_drop})"
+                    else:
+                        status_str = f"FILTERED (ok={int(rewards.sum())}/{len(rewards)}, infra_drop={infra_drop})"
+                print(
+                    f"[DAPO] Step {step} batch {gen_batch}: {w_tag} {task}_s{seed} -> {status_str} | "
+                    f"valid={len(valid_groups_data)}/{args.target_valid_groups} "
+                    f"(total_gen_groups={total_gen_groups}, downweighted={sampler.downweighted_count}, "
+                    f"skipped={sampler.skipped_total})",
+                    flush=True,
+                )
+
+        (roll_dir / "summary.json").write_text(json.dumps(all_eps, indent=2) + "\n")
+        train_ok = sum(1 for r in all_eps if r["success"])
+        train_n = len(all_eps)
+        avg_turns = float(np.mean([r["turns"] for r in all_eps])) if all_eps else 0.0
+        print(
+            f"[Rollout {step_tag}] success={train_ok}/{train_n} ({train_ok/max(1,train_n):.1%}), "
+            f"avg_turns={avg_turns:.1f}, gen_batches={gen_batches}, total_gen_groups={total_gen_groups}",
+            flush=True,
+        )
+
+        # 3. GRPO Advantage & Gradient Update (cap to target_valid_groups for consistent batch size)
+        optimizer.zero_grad(set_to_none=True)
+        selected_groups = valid_groups_data[: args.target_valid_groups]
+        valid_groups = len(selected_groups)
+        used_trajs = 0
+        traj_items: list[tuple[dict[str, torch.Tensor], torch.Tensor, float]] = []
+
+        for _key, g, rewards in selected_groups:
+            std = float(np.std(rewards))
+            mean_r = float(np.mean(rewards))
+            for r, rew in zip(g, rewards):
+                adv = float((rew - mean_r) / (std + 1e-6))
+                if abs(adv) < 1e-6:
+                    continue
+                built = build_trajectory_inputs(processor, roll_gw / r["ep_tag"], args.max_seq_len)
+                if built is not None:
+                    inputs, mask = built
+                    traj_items.append((inputs, mask, adv))
+
+        total_loss_val = 0.0
+        grad_norm_val = 0.0
+        peak_vram_gb = 0.0
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats(device)
+        if traj_items:
+            scale = 1.0 / len(traj_items)
+            for inputs, mask, adv in traj_items:
+                loss, n_tok = compute_trajectory_loss(model, inputs, mask, adv, device)
+                if n_tok > 0:
+                    scaled = loss * scale
+                    scaled.backward()
+                    total_loss_val += float(scaled.item())
+                    used_trajs += 1
+            grad_norm_val = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0).item())
+            optimizer.step()
+            optimizer.zero_grad(set_to_none=True)
+            if torch.cuda.is_available():
+                peak_vram_gb = float(torch.cuda.max_memory_allocated(device) / (1024 ** 3))
+            torch.cuda.empty_cache()
+
+        # 4. Save checkpoint & hot-load LoRA into vLLM for next step
+        next_step_tag = f"step_{step + 1:04d}"
+        ckpt_dir = args.run_dir / "ckpt" / next_step_tag
+        save_peft_lora(model, ckpt_dir, rank=args.lora_rank, alpha=args.lora_alpha)
+        torch.save({"step": step + 1, "optimizer": optimizer.state_dict()}, ckpt_dir / "optimizer.pt")
+
+        lora_name = f"lora_{next_step_tag}"
+        load_lora_into_vllm(args.vllm_url, lora_name, ckpt_dir, prev_name=prev_lora_name)
+        prev_lora_name = lora_name
+        active_model = lora_name
+
+        dt_step = time.monotonic() - t_step
+        row = {
+            "step": step,
+            "policy": lora_name if used_trajs > 0 else active_model,
+            "train_success": train_ok / max(1, train_n),
+            "train_ok": train_ok,
+            "train_n": train_n,
+            "valid_groups": valid_groups,
+            "total_gen_groups": total_gen_groups,
+            "gen_batches": gen_batches,
+            "used_trajs": used_trajs,
+            "downweighted_states": sampler.downweighted_count,
+            "skipped_total": sampler.skipped_total,
+            "recoveries_total": sampler.recoveries_total,
+            "avg_turns": avg_turns,
+            "loss": total_loss_val,
+            "grad_norm": grad_norm_val,
+            "step_seconds": round(dt_step, 1),
+            **val_metrics,
+        }
+        history.append(row)
+        with metrics_path.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+        write_progress_md(args.run_dir, args.run_title, history)
+        print(
+            f"[Update {step_tag}] valid={valid_groups}/{total_gen_groups} (batches={gen_batches}), "
+            f"used_trajs={used_trajs}, loss={total_loss_val:.4f}, grad_norm={grad_norm_val:.3f}, "
+            f"peak_vram={peak_vram_gb:.2f}GiB, dw={sampler.downweighted_count}, skip={sampler.skipped_total}, "
+            f"dt={dt_step:.1f}s -> next={active_model}",
+            flush=True,
+        )
+
+    # Final greedy held-out validation on the final trained checkpoint (lora_step_XXXX)
+    if args.steps > 0 and (not history or int(history[-1]["step"]) < args.steps):
+        t_final = time.monotonic()
+        final_tag = f"step_{args.steps:04d}"
+        eval_dir = args.run_dir / "eval" / final_tag
+        eval_gw = eval_dir / "gw_records"
+        eval_eps = eval_dir / "episodes"
+        set_gateway_config(args.gw_url, model=active_model, temperature=0.0, records_dir=eval_gw)
+        eval_results = []
+        with ThreadPoolExecutor(max_workers=args.rollout_workers) as pool:
+            futs = []
+            for idx, (task, seed, h_turns) in enumerate(eval_all):
+                w_tag = "k2" if h_turns > 0 else "full"
+                futs.append(pool.submit(
+                    run_one_episode, root, harness_py, libero_py, mesa_dir,
+                    sam3_urls[idx % len(sam3_urls)], args.geo3d_url, args.depth_source, args.gw_url, active_model,
+                    task, seed, f"val_{idx:02d}_{w_tag}_{task}_s{seed}", eval_eps, args.max_turns,
+                    args.memory_mode, h_turns, (h_turns == 0), args.max_tokens,
+                ))
+            for fut in as_completed(futs):
+                eval_results.append(fut.result())
+
+        k2_res = [r for r in eval_results if r.get("history_turns", 0) > 0]
+        full_res = [r for r in eval_results if r.get("history_turns", 0) == 0]
+        k2_ok = sum(1 for r in k2_res if r["success"])
+        full_ok = sum(1 for r in full_res if r["success"])
+        val_ok = k2_ok + full_ok
+        val_n = len(eval_results)
+        val_metrics = {
+            "val_k2_success": k2_ok / max(1, len(k2_res)),
+            "val_k2_ok": k2_ok,
+            "val_k2_n": len(k2_res),
+            "val_full_success": full_ok / max(1, len(full_res)),
+            "val_full_ok": full_ok,
+            "val_full_n": len(full_res),
+            "val_success": val_ok / max(1, val_n),
+            "val_ok": val_ok,
+            "val_n": val_n,
+            "val_avg_turns": float(np.mean([r["turns"] for r in eval_results])) if eval_results else 0.0,
+        }
+        (eval_dir / "summary.json").write_text(json.dumps(eval_results, indent=2) + "\n")
+        final_row = {
+            "step": args.steps,
+            "policy": active_model,
+            "train_success": 0.0,
+            "train_ok": 0,
+            "train_n": 0,
+            "valid_groups": 0,
+            "total_gen_groups": 0,
+            "gen_batches": 0,
+            "used_trajs": 0,
+            "downweighted_states": sampler.downweighted_count,
+            "skipped_total": sampler.skipped_total,
+            "recoveries_total": sampler.recoveries_total,
+            "avg_turns": val_metrics["val_avg_turns"],
+            "loss": 0.0,
+            "grad_norm": 0.0,
+            "step_seconds": round(time.monotonic() - t_final, 1),
+            **val_metrics,
+        }
+        history.append(final_row)
+        with metrics_path.open("a") as f:
+            f.write(json.dumps(final_row) + "\n")
+        write_progress_md(args.run_dir, args.run_title, history)
+        print(
+            f"[Final Val {final_tag}] K=2={k2_ok}/{len(k2_res)} ({val_metrics['val_k2_success']:.1%}) | "
+            f"full={full_ok}/{len(full_res)} ({val_metrics['val_full_success']:.1%}) | "
+            f"combined={val_ok}/{val_n} ({val_metrics['val_success']:.1%})",
+            flush=True,
+        )
+
+    print("\n=== ONLINE GRPO TRAINING COMPLETE ===", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -15,12 +15,13 @@ along -z, +y up the picture, pixel (0, 0) the top-left one).
 
 from __future__ import annotations
 
+import copy
 import math
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -235,6 +236,29 @@ class DepthScene:
     def close(self) -> None:
         self._pool.shutdown(wait=False)
         self.sam.close()
+
+    def snapshot(self) -> dict[str, Any]:
+        """Capture pure perception state (masks, measured records, carried items, counters) for branching.
+
+        Excludes non-copyable handles (``sam`` HTTP client, ``_pool`` executor, ``get_views``, ``hands``, ``log``).
+        """
+        return {
+            "masks": copy.deepcopy(self.masks),
+            "records": copy.deepcopy(self.records),
+            "carried": copy.deepcopy(self.carried),
+            "by_hand": copy.deepcopy(self.by_hand),
+            "next_mask": int(self.next_mask),
+            "next_thing": int(self.next_thing),
+        }
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        """Restore perception state captured by :meth:`snapshot` using deep copies so snapshots remain reusable."""
+        self.masks = copy.deepcopy(snap["masks"])
+        self.records = copy.deepcopy(snap["records"])
+        self.carried = copy.deepcopy(snap["carried"])
+        self.by_hand = copy.deepcopy(snap["by_hand"])
+        self.next_mask = int(snap["next_mask"])
+        self.next_thing = int(snap["next_thing"])
 
     # -- outlines --------------------------------------------------------------------------------
     def views(self, cams) -> dict[str, DepthView]:

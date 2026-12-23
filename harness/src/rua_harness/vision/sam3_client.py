@@ -217,19 +217,24 @@ class Sam3Client:
         return status, data
 
     def _request(self, method: str, path: str, body: dict | None) -> tuple[int, dict]:
-        for attempt in (1, 2):
+        max_attempts = 3
+        backoffs = (0.5, 1.5)
+        for attempt in range(1, max_attempts + 1):
             try:
                 resp = self._http.request(method, path, json=body)
                 break
             except httpx.TimeoutException as exc:
-                raise Sam3Unavailable(f"SAM3 service at {self.url} gave no answer within {self._timeout:g}s "
-                                      f"({type(exc).__name__})") from exc
+                if attempt == max_attempts:
+                    raise Sam3Unavailable(f"SAM3 service at {self.url} gave no answer within {self._timeout:g}s "
+                                          f"after {max_attempts} attempts ({type(exc).__name__})") from exc
+                self._count("retries")
+                time.sleep(backoffs[attempt - 1])
             except httpx.TransportError as exc:  # refused, reset, or a stale keep-alive connection
-                if attempt == 2:
+                if attempt == max_attempts:
                     raise Sam3Unavailable(f"SAM3 service at {self.url} is not reachable ({type(exc).__name__}: "
                                           f"{exc}); start it with scripts/sam3_service.sh start GPU PORT") from exc
                 self._count("retries")
-                time.sleep(0.2)
+                time.sleep(backoffs[attempt - 1])
         try:
             data = resp.json()
         except ValueError:

@@ -238,6 +238,22 @@ class LiberoSim:
         return {"step": self.steps, "horizon": self.horizon, "success": self.success, "over": self.over,
                 "timing": dict(self.timings)}
 
+    def subgoals(self) -> list[dict]:
+        """Evaluate individual BDDL goal predicates (for diagnostic/forking research; not shown to model)."""
+        parsed = getattr(self.rs, "parsed_problem", None) or {}
+        goal_state = parsed.get("goal_state") or []
+        eval_fn = getattr(self.rs, "_eval_predicate", None)
+        if not eval_fn or not goal_state:
+            return []
+        out = []
+        for st in goal_state:
+            try:
+                ok = bool(eval_fn(st))
+            except Exception:
+                ok = False
+            out.append({"pred": [str(x) for x in st], "ok": ok})
+        return out
+
     def snapshot(self) -> dict:
         """Capture exact MuJoCo physics state + controller goals + episode progress for deterministic restore/forking."""
         ctrl_obj = getattr(self.rs.robots[0], "controller", None)
@@ -257,6 +273,7 @@ class LiberoSim:
             "success": bool(self.success),
             "rs_timestep": int(getattr(self.rs, "timestep", self.steps)),
             "rs_done": bool(getattr(self.rs, "done", False)),
+            "subgoals": self.subgoals(),
         }
 
     def restore(self, snap: dict) -> dict:
